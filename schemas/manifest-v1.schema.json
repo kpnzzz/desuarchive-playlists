@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desuarchive-playlists.local/schema/manifest-v1.json",
+  "title": "Desuarchive playlist manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "thread_number",
+    "subject",
+    "source_url",
+    "extracted_at",
+    "extractor_version",
+    "post_order",
+    "youtube",
+    "export_only",
+    "rejected",
+    "playlist",
+    "approval",
+    "complete",
+    "expected_post_count",
+    "incompleteness_reasons",
+    "fingerprint"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "thread_number": {"type": "string", "pattern": "^[0-9]+$"},
+    "subject": {"type": "string"},
+    "source_url": {"type": "string", "format": "uri-reference"},
+    "extracted_at": {"type": "string", "minLength": 1},
+    "extractor_version": {"type": "string", "minLength": 1},
+    "post_order": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[0-9]+$"},
+      "uniqueItems": true
+    },
+    "youtube": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["video_id", "original_url", "canonical_url"],
+        "properties": {
+          "video_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{11}$"},
+          "original_url": {"type": "string", "minLength": 1},
+          "canonical_url": {"type": "string", "pattern": "^https://www\\.youtube\\.com/watch\\?v=[A-Za-z0-9_-]{11}$"},
+          "post_number": {"type": "string", "pattern": "^[0-9]+$"}
+        }
+      }
+    },
+    "export_only": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "url", "disposition"],
+        "properties": {
+          "kind": {"enum": ["bandcamp", "soundcloud"]},
+          "url": {"type": "string", "minLength": 1},
+          "disposition": {"const": "export_only"},
+          "post_number": {"type": "string", "pattern": "^[0-9]+$"}
+        }
+      }
+    },
+    "rejected": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["url", "reason"],
+        "properties": {
+          "url": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1},
+          "post_number": {"type": "string", "pattern": "^[0-9]+$"}
+        }
+      }
+    },
+    "playlist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "privacy"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1},
+        "privacy": {"enum": ["private", "unlisted", "public"]}
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {"state": {"const": "unapproved"}}
+    },
+    "complete": {"type": "boolean"},
+    "expected_post_count": {"type": ["integer", "null"], "minimum": 0},
+    "incompleteness_reasons": {"type": "array", "items": {"type": "string"}},
+    "fingerprint": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  }
+}

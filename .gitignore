@@ -1,0 +1,46 @@
+# Local configuration and credentials
+.env
+.env.*
+*.env
+!.env.example
+.firefox-unlisted.env
+*.firefox-unlisted.env
+credentials.json
+credentials-*.json
+token.json
+token-*.json
+client_secret*.json
+google-oauth-client.json
+pairing.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Databases, sidecars, and local recovery copies
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.bak
+*.backup
+*.before-*
+
+# User-saved archive captures and exports
+fixtures/raw/
+exports/
+
+# Runtime and build output
+.venv/
+.tools/
+.codex/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+*.egg-info/
+build/
+dist/
+.artifacts/

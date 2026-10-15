@@ -1,0 +1,18 @@
+{
+  "name": "desuarchive-playlists-extension",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Buildless Firefox extractor extension tooling",
+  "scripts": {
+    "test": "node --test tests-js/*.test.js",
+    "lint": "web-ext lint --source-dir extension",
+    "build": "web-ext build --source-dir extension --artifacts-dir .artifacts/web-ext",
+    "sign:unlisted": "test -n \"$WEB_EXT_API_KEY\" && test -n \"$WEB_EXT_API_SECRET\" && web-ext sign --source-dir extension --artifacts-dir .artifacts/web-ext --channel=unlisted --api-key \"$WEB_EXT_API_KEY\" --api-secret \"$WEB_EXT_API_SECRET\""
+  },
+  "devDependencies": {
+    "web-ext": "10.5.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

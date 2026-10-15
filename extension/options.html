@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Desuarchive companion pairing</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>Local companion pairing</h1>
+    <p>Copy the exact extension origin below into the companion pairing command, then paste its endpoint and secret here.</p>
+    <form id="pairing-form">
+      <label for="extension-origin">Extension origin</label>
+      <input id="extension-origin" name="extension-origin" type="text" readonly>
+      <label for="endpoint">Loopback endpoint</label>
+      <input id="endpoint" name="endpoint" type="text" value="http://127.0.0.1:8765" autocomplete="off" required>
+      <label for="secret">Pairing secret</label>
+      <input id="secret" name="secret" type="password" autocomplete="off" spellcheck="false" required>
+      <button type="submit">Save pairing</button>
+    </form>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="src/pairing.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

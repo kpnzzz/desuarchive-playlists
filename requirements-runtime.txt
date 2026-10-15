@@ -1,0 +1,4 @@
+google-auth==2.58.0
+google-auth-oauthlib==1.4.1
+keyring==25.7.0
+requests==2.34.2

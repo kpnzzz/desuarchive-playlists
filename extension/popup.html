@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Desuarchive Playlist Extractor</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>Desuarchive thread</h1>
+    <p id="status" role="status">Click Extract to inspect the loaded thread.</p>
+    <div class="actions">
+      <button id="extract" type="button">Extract</button>
+      <button id="transfer" type="button" disabled>Transfer to companion</button>
+    </div>
+    <pre id="preview" aria-label="Extraction preview"></pre>
+  </main>
+  <script src="src/manifest.js"></script>
+  <script src="src/pairing.js"></script>
+  <script src="src/companion.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+{
+  "thread_number": "900000001",
+  "subject": "/fixture/",
+  "source_url": "https://desuarchive.org/mu/thread/900000001/",
+  "post_order": [
+    "900000001",
+    "900000002",
+    "900000003",
+    "900000004",
+    "900000005"
+  ],
+  "expected_post_count": 5,
+  "complete": true,
+  "youtube": [
+    {
+      "video_id": "dQw4w9WgXcQ",
+      "original_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "canonical_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "post_number": "900000001"
+    },
+    {
+      "video_id": "lmnopqrstuv",
+      "original_url": "https://youtu.be/lmnopqrstuv?si=fixture",
+      "canonical_url": "https://www.youtube.com/watch?v=lmnopqrstuv",
+      "post_number": "900000002"
+    }
+  ],
+  "export_only": [
+    {
+      "kind": "bandcamp",
+      "url": "https://artist.bandcamp.com/track/fixture",
+      "disposition": "export_only",
+      "post_number": "900000004"
+    },
+    {
+      "kind": "soundcloud",
+      "url": "https://soundcloud.com/artist/fixture",
+      "disposition": "export_only",
+      "post_number": "900000004"
+    }
+  ],
+  "rejected": [
+    {
+      "url": "https://mixcloud.com/artist/fixture",
+      "reason": "unsupported_host",
+      "post_number": "900000005"
+    }
+  ]
+}
