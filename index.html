@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A local-first Firefox extension and Python companion for reviewing media from one manually opened Desuarchive thread and creating approved YouTube playlists.">
+  <title>Desuarchive Playlist Extractor · Desuarchive Companion</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="index.html" aria-label="Desuarchive Playlist Extractor home">
+      <span class="brand-mark" aria-hidden="true">D</span>
+      <span>Desuarchive<br>Playlist Extractor</span>
+    </a>
+    <nav aria-label="Main navigation">
+      <a href="privacy.html">Privacy</a>
+      <a href="terms.html">Terms</a>
+      <a href="https://github.com/kpnzzz/desuarchive-playlists">Source</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <p class="eyebrow">A small, local-first tool</p>
+    <h1 id="hero-title">From one thread<br>to a playlist you review.</h1>
+      <p class="hero-copy">Extract links from a Desuarchive music thread you opened yourself. Review the result locally, then choose whether to send eligible videos to YouTube.</p>
+      <div class="hero-actions">
+        <a class="button button-primary" href="https://github.com/kpnzzz/desuarchive-playlists">View the source</a>
+        <a class="button button-secondary" href="https://github.com/kpnzzz/desuarchive-playlists/issues">Ask for support</a>
+      </div>
+      <p class="note">The extension only reads the loaded page after you click Extract. It does not crawl the archive.</p>
+    </section>
+
+    <section class="steps" aria-labelledby="steps-title">
+      <div class="section-heading">
+        <p class="eyebrow">How it works</p>
+        <h2 id="steps-title">You stay in control at each step.</h2>
+      </div>
+      <ol class="step-list">
+        <li>
+          <span class="step-number">01</span>
+          <h3>Open a thread</h3>
+          <p>Load one complete `/mu/` thread in Firefox. The extension waits for your explicit action.</p>
+        </li>
+        <li>
+          <span class="step-number">02</span>
+          <h3>Inspect the manifest</h3>
+          <p>See ordered YouTube links, export-only links, and rejected entries before anything leaves the browser.</p>
+        </li>
+        <li>
+          <span class="step-number">03</span>
+          <h3>Approve locally</h3>
+          <p>A local Python companion stores the manifest in SQLite. Reviews and write approvals are separate decisions.</p>
+        </li>
+        <li>
+          <span class="step-number">04</span>
+          <h3>Choose what happens</h3>
+          <p>Optional YouTube access validates videos. Playlist writes use a separate scope, exact approvals, and private playlists.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="details" aria-labelledby="details-title">
+      <div>
+        <p class="eyebrow">Built for deliberate use</p>
+        <h2 id="details-title">No hidden queue from the web page.</h2>
+      </div>
+      <div class="details-copy">
+        <p>The browser extension and companion run on your device. Manifests, approvals, quota history, and backlog provenance are held in a private local database. Refresh credentials stay in your operating system keyring.</p>
+        <p>The default Google authorization is read-only. A separate write profile and explicit approval are required before the app can create playlists or add videos.</p>
+        <a class="text-link" href="privacy.html">Read the privacy notice <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+
+    <section class="status-card" aria-labelledby="status-title">
+      <div class="status-indicator" aria-hidden="true"></div>
+      <div>
+        <p class="eyebrow">Project status</p>
+        <h2 id="status-title">Source and local test workflows are available.</h2>
+        <p>Automated tests use local fixtures and fake YouTube adapters. Google Cloud setup, OAuth consent, Firefox signing, and account use need manual configuration. The project does not promise Google approval, public-launch readiness, or permanent tokens.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <a class="footer-brand" href="index.html">Desuarchive Playlist Extractor · Desuarchive Companion</a>
+    <nav aria-label="Footer navigation">
+      <a href="privacy.html">Privacy</a>
+      <a href="terms.html">Terms</a>
+      <a href="https://github.com/kpnzzz/desuarchive-playlists/issues">Support</a>
+    </nav>
+    <p>An independent open-source project. Not affiliated with Google, YouTube, or Desuarchive.</p>
+  </footer>
+</body>
+</html>

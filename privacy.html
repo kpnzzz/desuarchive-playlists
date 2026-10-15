@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Privacy information for the Desuarchive Playlist Extractor website, Firefox extension, and local companion.">
+  <title>Privacy — Desuarchive Playlist Extractor</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="index.html" aria-label="Desuarchive Playlist Extractor home">
+      <span class="brand-mark" aria-hidden="true">D</span>
+      <span>Desuarchive<br>Playlist Extractor</span>
+    </a>
+    <nav aria-label="Main navigation">
+      <a href="privacy.html" aria-current="page">Privacy</a>
+      <a href="terms.html">Terms</a>
+      <a href="https://github.com/kpnzzz/desuarchive-playlists">Source</a>
+    </nav>
+  </header>
+
+  <main id="main" class="policy-page">
+    <p class="eyebrow">Privacy notice</p>
+    <h1>Where your data goes</h1>
+    <p class="policy-intro">This notice describes the static project website and the separately installed Firefox extension and Python companion. The site does not receive the data you process with the local application.</p>
+
+    <section>
+      <h2>The project website</h2>
+      <p>This site is served by GitHub Pages. It contains no analytics, advertising, cookies set by this project, forms, external fonts, embedded content, or client-side scripts. When a GitHub Pages site is visited, GitHub logs and stores visitor IP addresses for security purposes. GitHub handles that information under its own <a href="https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages">Pages data collection notice</a> and <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">Privacy Statement</a>; the project maintainer does not receive or manage those hosting logs.</p>
+      <p>Following a link to GitHub, Google, YouTube, or Desuarchive takes you to that service, which processes your request under its own policies. Support is handled through <a href="https://github.com/kpnzzz/desuarchive-playlists/issues">GitHub Issues</a>. Do not post credentials, pairing secrets, database files, private channel details, or raw archive captures there.</p>
+    </section>
+
+    <section>
+      <h2>The browser extension and local companion</h2>
+      <p>The extension reads the already-loaded Desuarchive thread only after you click Extract. It does not crawl, paginate, or fetch archive content. It builds a manifest in the browser and transfers that manifest only when you click Transfer, to the paired Python companion on your own device over loopback (<code>127.0.0.1</code>). It does not upload raw page files, audio, or video files.</p>
+      <p>The extension stores its local companion pairing in Firefox extension storage. The pairing secret is also held in the companion's local pairing file. Keep that file private and remove the pairing when it is no longer needed.</p>
+      <p>The companion stores manifests, source thread identifiers and URLs, media URLs and video IDs, review decisions, channel metadata, validation results, quota records, write plans, playlist IDs, retry state, audit events, backlog references, and provenance in a local SQLite database. On supported POSIX systems, the database and its directory are created with private file permissions. This is local storage, not application-level encryption; protect the device and its backups.</p>
+    </section>
+
+    <section>
+      <h2>Google and YouTube data</h2>
+      <p>YouTube access is optional. The read profile requests only <code>https://www.googleapis.com/auth/youtube.readonly</code> to list channels owned by the authorized account and validate requested video IDs. It cannot create or change playlists. The separate opt-in writer requests only <code>https://www.googleapis.com/auth/youtube.force-ssl</code>. It can create a private playlist and add approved video IDs after the user confirms the channel, reviews the frozen plan or standing policy, and approves its exact fingerprint.</p>
+      <p>When you use these features, the companion sends the necessary channel or video IDs to YouTube API Services. A playlist write also sends playlist metadata, including its title and reconciliation marker, and the selected video IDs. The app does not request Google email or profile scopes. It does not upload files.</p>
+      <p>OAuth refresh credentials are stored in the operating system keyring. The app fails closed if a recognized secure keyring is unavailable; it does not fall back to storing refresh tokens in SQLite or a plaintext token file. The downloaded desktop OAuth client configuration is a separate local file and should remain outside the repository.</p>
+      <p>Channel and video API-derived metadata is tracked locally with a 30-day refresh-or-delete deadline. There is no background cleanup service. The command <code>youtube auth delete-local</code> removes the keyring credential and API-derived state, including backlog references and provenance, but leaves stored source manifests and their reviews in the database. It does not delete backups or exported files. To remove those manifests, stop the companion and delete the local database and any copies or exports you made.</p>
+      <p><code>youtube auth revoke</code> sends the refresh token to Google's revocation endpoint and, after successful revocation, removes local credentials and API-derived data. If revocation fails, the tool reports the failure and retains the local credential so you can retry. Local deletion alone does not revoke Google's grant. Reauthorization clears OAuth-derived state while preserving durable backlog references and provenance; the local backup made by the recovery wizard remains until you delete it.</p>
+      <p>Google API data is used only to provide the user-requested application features. The project does not use it for advertising or sell it. Data use is subject to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy, including its Limited Use requirements</a>, and the <a href="https://developers.google.com/youtube/terms/api-services-terms-of-service">YouTube API Services Terms of Service</a>. See also Google's <a href="https://policies.google.com/privacy">Privacy Policy</a>.</p>
+      <p>To review or revoke this app's Google access, visit <a href="https://myaccount.google.com/connections">Google Account connections</a>. Revoking there is separate from removing local data.</p>
+    </section>
+
+    <section>
+      <h2>Retention and deletion</h2>
+      <p>Manifests and durable backlog/provenance records remain in local storage until you remove them. SQLite backups made before OAuth reauthorization are also retained until you delete them; they can contain the same local records as the main database. The app does not control copies you export or back up outside its state directory.</p>
+      <p>To remove the complete local history, stop the companion first, then delete the state database and its SQLite sidecar files, any pre-reauthorization backups, exported manifests, and the pairing file. Remove the extension's local pairing by uninstalling the extension or clearing its local storage. These steps do not revoke a Google grant; use the revoke command for that.</p>
+    </section>
+
+    <section>
+      <h2>Questions</h2>
+      <p>For project questions, use <a href="https://github.com/kpnzzz/desuarchive-playlists/issues">GitHub Issues</a>. Please do not include secrets or private user data.</p>
+    </section>
+    <p class="updated">Last updated: October 15, 2026</p>
+  </main>
+
+  <footer class="site-footer">
+    <a class="footer-brand" href="index.html">Desuarchive Playlist Extractor</a>
+    <nav aria-label="Footer navigation"><a href="privacy.html" aria-current="page">Privacy</a><a href="terms.html">Terms</a><a href="https://github.com/kpnzzz/desuarchive-playlists/issues">Support</a></nav>
+    <p>Independent project. Not affiliated with Google, YouTube, or Desuarchive.</p>
+  </footer>
+</body>
+</html>
