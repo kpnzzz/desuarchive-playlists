@@ -6,6 +6,9 @@
 - Extraction reads only the loaded document after an explicit user action.
 - Detect and report an incomplete thread instead of silently exporting partial data.
 - Store the source thread number, subject, URL, post order, and extraction timestamp.
+- In local-app mode, acknowledge an authenticated capture after SQLite
+  accepts the manifest and the companion saves a durable copy in the private
+  inbox folder. Pick up inbox captures automatically on the same machine.
 
 ## Media handling
 
@@ -37,9 +40,8 @@
   allocated-but-uninserted references to the global backlog.
 - Reserve each request atomically before dispatch.  Count create/insert as 50
   units and reconciliation reads as 1 unit, keep the configured daily reserve,
-  use the YouTube quota day in `America/Los_Angeles`, and pause until the next
-  Pacific day on transient failures.  Authoritative quota exhaustion, or an
-  inability to reserve the next 50-unit insertion after a playlist exists,
+  use the YouTube quota day in `America/Los_Angeles`. Authoritative quota
+  exhaustion, or an inability to reserve the next 50-unit insertion after a playlist exists,
   seals that playlist and requeues its uninserted references.  Ambiguous
   reservations count even when the HTTP outcome is unknown.  The readiness
   calculation includes legacy writer attempts, applicable read journal units,
@@ -52,14 +54,44 @@
   recorded absence, and block on multiple matches.  Reconcile playlist items
   against the complete ordered prefix before adopting or retrying an insert;
   block divergence.  Unavailable videos remain as durable skipped entries.
+- Wait five seconds before continuing after every five successful video
+  additions. For an insertion failure that can be retried safely, allow three
+  retries after waits of 30, 60, and 120 seconds, honoring a longer
+  `Retry-After` when provided. A successful addition resets the retry
+  allowance. After the third failed retry, stop and retain the current
+  playlist, pending item, and attempt history as a SQLite checkpoint. The
+  checkpoint pauses until the next Pacific quota day or a later
+  `Retry-After` deadline.
+  Quota, authorization, permanent rejections, and inconsistent remote
+  state follow their existing stop or skip rules.
 - Migration 5 and the backlog seam expose local `youtube backlog policy
   prepare|approve`, `enqueue`, `status`, bounded `run-window`, and
   `playlists --thread-number` commands.  The historical `youtube write status`
   command remains available, while migrated legacy `run-chunk` plans fail
   closed.
-- The eventual always-on worker that fills the global queue to the configured
-  quota and a richer duplicate-extraction UI are deferred; the exact playlist
-  lookup command is available now.
+
+## Unattended local worker
+
+- Keep Firefox capture user-triggered. The local worker waits for authenticated
+  captures and uses SQLite for queue, approval, validation, and write state.
+- Keep one immutable SQLite inventory entry per exported thread. Replayed
+  captures must not create another queue entry. Use normalized YouTube video
+  IDs to skip additions already recorded as successful by this project.
+  Keep that history in the local database across worker runs and remote
+  removals. Do not query YouTube playlists to rebuild the history.
+- The app starts in intake-and-status mode by default. An explicit unattended
+  opt-in with an approved standing-policy fingerprint authorizes downstream
+  processing of inbox captures and the established FIFO backlog for that
+  policy's confirmed channel. This approval replaces repeated per-capture
+  and per-batch confirmations in unattended mode. The manual workflow
+  retains its existing approval and preview steps.
+- Reuse the stored write grant. Verify the channel behind it matches the
+  selected policy, and pause with actionable status if authorization fails.
+  Keep the approved quota limit, reserve, pacing, retry, and reconciliation
+  rules. At a quota reset, finish an eligible unsealed batch or create a
+  private batch when the queue meets the policy's readiness threshold.
+- Provide a separate loopback dashboard with queue, playlist, quota, and
+  next-run status and a persistent pause control. Pausing keeps intake open.
 
 ## OAuth publishing and recovery
 

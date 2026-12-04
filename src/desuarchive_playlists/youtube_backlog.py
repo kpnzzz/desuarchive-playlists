@@ -16,6 +16,9 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import time
+import threading
+import math
 import uuid
 from typing import Any, Callable, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
@@ -181,11 +184,16 @@ class QuotaWindowBacklog:
         *,
         clock: Callable[[], datetime] | None = None,
         worker_id: str | None = None,
+        sleeper: Callable[[float], None] | None = None,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
     ) -> None:
         self.store = store
         self.adapter = adapter
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.sleeper = sleeper or time.sleep
+        self._run_lock = threading.Lock()
+        self._running_batch: str | None = None
+        self._clock_offset = timedelta()
         self.worker_id = worker_id or f"backlog-{uuid.uuid4().hex}"
         if lease_seconds < 1:
             raise ValueError("lease_seconds must be positive")
@@ -414,7 +422,7 @@ class QuotaWindowBacklog:
                 params,
             ).fetchone()
             batches = self.store.connection.execute(
-                "SELECT batch_id, playlist_title, playlist_id, state, seal_reason, next_run_at, created_at FROM youtube_backlog_batches ORDER BY created_at, batch_id"
+                "SELECT batch_id, playlist_title, playlist_id, state, seal_reason, block_reason, next_run_at, created_at FROM youtube_backlog_batches ORDER BY created_at, batch_id"
             ).fetchall()
         waiting_distinct = int(waiting_distinct_row["count"])
         quota_used = self._quota_used(day)
@@ -469,26 +477,218 @@ class QuotaWindowBacklog:
             ).fetchall()
         return [str(row["playlist_id"]) for row in rows]
 
-    def run_window(self, *, policy_fingerprint: str | None = None, max_operations: int | None = None, now: datetime | None = None) -> dict[str, Any]:
-        """Run one bounded window; quota exhaustion seals and requeues."""
+    def recover_service_unavailable(self, batch_id: str, playlist_id: str, *, policy_fingerprint: str) -> dict[str, Any]:
+        """Reopen one specifically blocked batch after read-only reconciliation.
 
-        if max_operations is not None and (isinstance(max_operations, bool) or max_operations < 1):
-            raise ValueError("max_operations must be positive")
+        This method never creates a playlist, allocates a batch, or inserts an
+        item. The failed insertion and its quota reservation remain unchanged.
+        """
         self._require_write_metadata()
         policy = self._approved_policy(policy_fingerprint)
-        current = self._now(now)
-        policy_fp = str(policy["policy_fingerprint"])
-        batch = self._active_batch(policy_fp)
-        if batch is None:
-            prepared = self._allocate_batch(policy, current)
-            if prepared is None:
-                return self.status(policy_fingerprint=policy_fp)
-            batch = prepared
-        if batch.get("next_run_at") and _parse_timestamp(str(batch["next_run_at"])) > current:
-            return self.status(policy_fingerprint=policy_fp)
-        batch_id = str(batch["batch_id"])
-        self._acquire_lease(batch_id, current)
+        current = self._now()
+        batch = self._get_batch(batch_id)
+        if (batch['policy_fingerprint'] != policy_fingerprint or batch['playlist_id'] != playlist_id
+                or not playlist_id or batch['state'] != 'blocked'
+                or batch['block_reason'] != 'playlist_item_insert_failed' or batch['seal_reason'] is not None):
+            raise BacklogBlockedError('batch is not eligible for this recovery')
+
+        lease_owner = f'{self.worker_id}:recovery:{uuid.uuid4().hex}'
+        # Reject even a lease held by this worker: concurrent calls on the same
+        # manager must not both believe they have exclusive ownership.
+        with self.store._lock:
+            try:
+                self.store.connection.execute('BEGIN IMMEDIATE')
+                lease = self.store.connection.execute('SELECT leased_until FROM youtube_backlog_leases WHERE batch_id = ?', (batch_id,)).fetchone()
+                if lease is not None and str(lease['leased_until']) > _timestamp(current):
+                    raise BacklogError('backlog batch is already leased')
+                self.store.connection.execute(
+                    'INSERT INTO youtube_backlog_leases (batch_id, owner, leased_until, acquired_at) VALUES (?, ?, ?, ?) ON CONFLICT(batch_id) DO UPDATE SET owner = excluded.owner, leased_until = excluded.leased_until, acquired_at = excluded.acquired_at',
+                    (batch_id, lease_owner, _timestamp(current + timedelta(seconds=self.lease_seconds)), _timestamp(current)))
+                self.store.connection.commit()
+            except Exception:
+                self.store.connection.rollback()
+                raise
         try:
+            with self.store._lock:
+                attempt = self.store.connection.execute("SELECT * FROM youtube_backlog_attempts WHERE batch_id = ? AND operation = 'playlistItems.insert' ORDER BY id DESC LIMIT 1", (batch_id,)).fetchone()
+                refs = [dict(row) for row in self.store.connection.execute("SELECT * FROM youtube_backlog_references WHERE batch_id = ? ORDER BY reference_id", (batch_id,)).fetchall()]
+                provenance = [dict(row) for row in self.store.connection.execute('SELECT * FROM youtube_backlog_provenance WHERE batch_id = ? ORDER BY reference_id', (batch_id,)).fetchall()]
+            inserted = self._batch_inserted_video_ids(batch_id)
+            pending = self._pending_batch_video_ids(batch_id)
+            failed_ref = next((r for r in refs if attempt is not None and r['reference_id'] == attempt['reference_id']), None)
+            if (attempt is None or attempt['status'] != 'failed' or attempt['reason'] != 'SERVICE_UNAVAILABLE'
+                    or failed_ref is None or failed_ref['state'] != 'allocated' or not pending
+                    or failed_ref['video_id'] != pending[0] or any(r['state'] not in ('inserted', 'allocated') for r in refs)
+                    or set(inserted) & set(pending)):
+                raise BacklogBlockedError('latest failed insertion does not match the next allocated reference')
+            if {r['reference_id'] for r in refs if r['state'] == 'inserted'} != {p['reference_id'] for p in provenance}:
+                raise BacklogBlockedError('inserted references and provenance disagree')
+            refs_by_id = {r['reference_id']: r for r in refs}
+            if any(p['video_id'] != refs_by_id[p['reference_id']]['video_id'] for p in provenance):
+                raise BacklogBlockedError('provenance video does not match its reference')
+
+            def read_pages(operation: str) -> list[Mapping[str, Any]]:
+                values: list[Mapping[str, Any]] = []
+                token: str | None = None
+                seen: set[str] = set()
+                while True:
+                    observed = self._now()
+                    with self.store._lock:
+                        lease = self.store.connection.execute('SELECT owner, leased_until FROM youtube_backlog_leases WHERE batch_id = ?', (batch_id,)).fetchone()
+                        if lease is None or lease['owner'] != lease_owner or str(lease['leased_until']) <= _timestamp(observed):
+                            raise BacklogBlockedError('recovery lease expired')
+                        renewed = self.store.connection.execute('UPDATE youtube_backlog_leases SET leased_until = ? WHERE batch_id = ? AND owner = ? AND leased_until > ?', (_timestamp(observed + timedelta(seconds=self.lease_seconds)), batch_id, lease_owner, _timestamp(observed)))
+                        if renewed.rowcount != 1:
+                            raise BacklogBlockedError('recovery lease expired')
+                    try:
+                        read_id = self._reserve(batch, policy, operation, PLAYLIST_READ_QUOTA_UNITS, observed)
+                    except WriteQuotaError as error:
+                        raise BacklogBlockedError('insufficient quota for recovery reconciliation') from error
+                    self._attempt(read_id, 'dispatched', current=observed)
+                    try:
+                        kwargs: dict[str, Any] = {}
+                        if token is not None:
+                            kwargs['page_token'] = token
+                        if operation == 'playlists.list':
+                            kwargs['marker'] = str(batch['description_marker'])
+                            page = _adapter_call(self.adapter, 'list_playlists', 'playlists_list', **kwargs)
+                        else:
+                            page = _adapter_call(self.adapter, 'list_playlist_items', 'playlist_items_list', playlist_id, **kwargs)
+                        items, next_token = _page_parts(page)
+                        self._attempt(read_id, 'succeeded', current=self._now())
+                    except Exception as error:
+                        self._attempt(read_id, 'failed', reason=_safe_reason(error, 'recovery_read_failed'), current=self._now())
+                        raise BacklogBlockedError('recovery reconciliation read failed') from error
+                    values.extend(items)
+                    if next_token is None:
+                        return values
+                    if next_token in seen:
+                        raise BacklogBlockedError('recovery reconciliation repeated a page token')
+                    seen.add(next_token)
+                    token = next_token
+
+            playlists = read_pages('playlists.list')
+            if len(playlists) != 1 or _response_id(playlists[0]) != playlist_id or playlists[0].get('privacy_status') != 'private':
+                raise BacklogBlockedError('existing private playlist was not uniquely verified')
+            remote = read_pages('playlistItems.list')
+            video_ids = [str(item.get('video_id', '')) for item in remote]
+            item_ids = [str(item.get('id') or '') for item in remote]
+            if (len(video_ids) not in (len(inserted), len(inserted) + 1)
+                    or video_ids != (inserted + pending[:1])[:len(video_ids)]
+                    or not all(item_ids) or len(set(item_ids)) != len(item_ids)):
+                raise BacklogBlockedError('remote items do not match the exact permitted prefix')
+            remote_by_video = dict(zip(video_ids, item_ids))
+            for row in refs + provenance:
+                if row.get('remote_item_id') is not None and row['video_id'] in inserted and row['remote_item_id'] != remote_by_video[row['video_id']]:
+                    raise BacklogBlockedError('remote playlist item ID disagrees with the journal')
+            for row in refs:
+                if row['state'] == 'allocated' and row['remote_item_id'] is not None:
+                    if row['video_id'] not in remote_by_video or row['remote_item_id'] != remote_by_video[row['video_id']]:
+                        raise BacklogBlockedError('allocated reference has an unexplained remote item ID')
+
+            # Recheck the gate, lease and snapshots under the write lock; the
+            # adoption and reopening commit together, including provenance.
+            observed = self._now()
+            with self.store._lock:
+                try:
+                    self.store.connection.execute('BEGIN IMMEDIATE')
+                    self._approved_policy(policy_fingerprint)
+                    latest = self.store.connection.execute("SELECT id, status, reason, reference_id FROM youtube_backlog_attempts WHERE batch_id = ? AND operation = 'playlistItems.insert' ORDER BY id DESC LIMIT 1", (batch_id,)).fetchone()
+                    lease = self.store.connection.execute('SELECT owner, leased_until FROM youtube_backlog_leases WHERE batch_id = ?', (batch_id,)).fetchone()
+                    active = self.store.connection.execute("SELECT 1 FROM youtube_backlog_batches WHERE policy_fingerprint = ? AND state IN ('allocated', 'running') LIMIT 1", (policy_fingerprint,)).fetchone()
+                    current_refs = [dict(row) for row in self.store.connection.execute('SELECT * FROM youtube_backlog_references WHERE batch_id = ? ORDER BY reference_id', (batch_id,)).fetchall()]
+                    current_provenance = [dict(row) for row in self.store.connection.execute('SELECT * FROM youtube_backlog_provenance WHERE batch_id = ? ORDER BY reference_id', (batch_id,)).fetchall()]
+                    if (self._get_batch(batch_id) != batch or current_refs != refs or current_provenance != provenance
+                            or latest is None or (latest['id'], latest['status'], latest['reason'], latest['reference_id']) != (attempt['id'], 'failed', 'SERVICE_UNAVAILABLE', attempt['reference_id'])
+                            or lease is None or lease['owner'] != lease_owner or str(lease['leased_until']) <= _timestamp(observed) or active is not None):
+                        raise BacklogBlockedError('recovery state changed or lease expired')
+                    if len(video_ids) > len(inserted):
+                        remote_id = item_ids[-1]
+                        for row in refs:
+                            if row['state'] == 'allocated' and row['video_id'] == pending[0]:
+                                if row['remote_item_id'] is not None and row['remote_item_id'] != remote_id:
+                                    raise BacklogBlockedError('allocated reference has a conflicting remote item ID')
+                                self.store.connection.execute("UPDATE youtube_backlog_references SET state = 'inserted', remote_item_id = ?, reason = NULL, inserted_at = ? WHERE reference_id = ?", (remote_id, _timestamp(observed), row['reference_id']))
+                                self.store.connection.execute('INSERT INTO youtube_backlog_provenance (batch_id, video_id, reference_id, manifest_fingerprint, source_ordinal, thread_number, remote_item_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (batch_id, row['video_id'], row['reference_id'], row['manifest_fingerprint'], row['source_ordinal'], row['thread_number'], remote_id, _timestamp(observed)))
+                    self.store.connection.execute("UPDATE youtube_backlog_batches SET state = 'running', block_reason = NULL, next_run_at = NULL, updated_at = ? WHERE batch_id = ?", (_timestamp(observed), batch_id))
+                    self.store._record_audit_locked('youtube_backlog_service_unavailable_recovered', None, {'batch_id': batch_id, 'playlist_id': playlist_id, 'failed_attempt_id': attempt['id'], 'item_already_present': len(video_ids) > len(inserted)})
+                    self.store.connection.commit()
+                except Exception:
+                    self.store.connection.rollback()
+                    raise
+            return self._get_batch(batch_id)
+        finally:
+            with self.store._lock:
+                self.store.connection.execute('DELETE FROM youtube_backlog_leases WHERE batch_id = ? AND owner = ?', (batch_id, lease_owner))
+
+    def _run_now(self) -> datetime:
+        return self._now() + self._clock_offset
+
+    def _renew_lease(self, batch_id: str) -> None:
+        current = self._run_now()
+        with self.store._lock:
+            cursor = self.store.connection.execute(
+                "UPDATE youtube_backlog_leases SET leased_until = ? WHERE batch_id = ? AND owner = ? AND leased_until > ?",
+                (_timestamp(current + timedelta(seconds=self.lease_seconds)), batch_id, self.worker_id, _timestamp(current)),
+            )
+            if cursor.rowcount != 1:
+                raise BacklogError("backlog batch lease was lost")
+
+    def _wait_until(self, batch_id: str, deadline: datetime) -> None:
+        while True:
+            self._renew_lease(batch_id)
+            remaining = (deadline - self._run_now()).total_seconds()
+            if remaining <= 0:
+                return
+            self.sleeper(min(remaining, max(0.1, self.lease_seconds / 3)))
+
+    def _restore_retry_checkpoint(self, prior: Mapping[str, Any]) -> None:
+        reason = prior.get("block_reason")
+        if reason not in {"insert_retry_wait", "insert_retry_exhausted"}:
+            return
+        batch_id = str(prior["batch_id"])
+        current = self._get_batch(batch_id)
+        if current["state"] != "running":
+            return
+        deadlines = [str(value) for value in (prior.get("next_run_at"), current.get("next_run_at")) if value]
+        self._update_batch(batch_id, state="running", block_reason=str(reason), next_run_at=max(deadlines) if deadlines else None)
+
+    def _pace_before_insert(self, batch_id: str) -> None:
+        with self.store._lock:
+            rows = self.store.connection.execute(
+                "SELECT video_id, MIN(created_at) AS inserted_at FROM youtube_backlog_provenance WHERE batch_id = ? GROUP BY video_id ORDER BY MIN(reference_id)",
+                (batch_id,),
+            ).fetchall()
+        if rows and len(rows) % 5 == 0:
+            deadline = _parse_timestamp(str(rows[-1]["inserted_at"])) + timedelta(seconds=5)
+            if deadline > self._run_now():
+                self._update_batch(batch_id, state="running", next_run_at=_timestamp(datetime.fromtimestamp(math.ceil(deadline.timestamp()), timezone.utc)), block_reason="insert_pacing")
+                self._wait_until(batch_id, deadline)
+                self._update_batch(batch_id, state="running")
+
+    def run_window(self, *, policy_fingerprint: str | None = None, max_operations: int | None = None, now: datetime | None = None) -> dict[str, Any]:
+        """Run a bounded number of video work items under an exclusive lease."""
+        if not self._run_lock.acquire(blocking=False):
+            raise BacklogError("this backlog manager is already running")
+        batch_id = None
+        self._clock_offset = self._now(now) - self._now() if now is not None else timedelta()
+        try:
+            if max_operations is not None and (isinstance(max_operations, bool) or max_operations < 1):
+                raise ValueError("max_operations must be positive")
+            self._require_write_metadata()
+            policy = self._approved_policy(policy_fingerprint)
+            current = self._run_now()
+            policy_fp = str(policy["policy_fingerprint"])
+            batch = self._active_batch(policy_fp)
+            if batch is None:
+                batch = self._allocate_batch(policy, current)
+                if batch is None:
+                    return self.status(policy_fingerprint=policy_fp)
+            if batch.get("next_run_at") and _parse_timestamp(str(batch["next_run_at"])) > current:
+                return self.status(policy_fingerprint=policy_fp)
+            batch_id = str(batch["batch_id"])
+            self._acquire_lease(batch_id, current)
+            self._running_batch = batch_id
             batch = self._get_batch(batch_id)
             if batch["state"] in {"sealed", "completed"}:
                 return self.status(policy_fingerprint=policy_fp)
@@ -496,27 +696,31 @@ class QuotaWindowBacklog:
                 if self._ensure_playlist(batch, current) is None:
                     return self.status(policy_fingerprint=policy_fp)
                 batch = self._get_batch(batch_id)
-            else:
-                if self._verify_existing_playlist(batch, current) is None:
-                    return self.status(policy_fingerprint=policy_fp)
-            if self._reconcile_items_if_needed(batch, current) is None:
+            elif self._verify_existing_playlist(batch, current) is None:
+                self._restore_retry_checkpoint(batch)
                 return self.status(policy_fingerprint=policy_fp)
-            batch = self._get_batch(batch_id)
+            if self._reconcile_items_if_needed(batch, self._run_now()) is None:
+                self._restore_retry_checkpoint(batch)
+                return self.status(policy_fingerprint=policy_fp)
             operations = 0
             for video_id in self._pending_batch_video_ids(batch_id):
                 if max_operations is not None and operations >= max_operations:
                     break
-                result = self._insert_video(batch, video_id, current)
+                self._pace_before_insert(batch_id)
+                result = self._insert_video(self._get_batch(batch_id), video_id, self._run_now())
                 operations += 1
                 if result in {"paused", "blocked"}:
                     break
-                batch = self._get_batch(batch_id)
             final_batch = self._get_batch(batch_id)
             if not self._pending_batch_video_ids(batch_id) and final_batch["state"] not in {"sealed", "blocked"}:
-                self._update_batch(batch_id, state="completed", next_run_at=None, block_reason=None, updated_at=_timestamp(current))
+                self._update_batch(batch_id, state="completed", updated_at=_timestamp(self._run_now()))
             return self.status(policy_fingerprint=policy_fp)
         finally:
-            self._release_lease(batch_id)
+            if self._running_batch is not None:
+                self._release_lease(self._running_batch)
+            self._running_batch = None
+            self._clock_offset = timedelta()
+            self._run_lock.release()
 
     # ---- local persistence -------------------------------------------------
 
@@ -582,6 +786,7 @@ class QuotaWindowBacklog:
 
         if batch_size < 1 or batch_size > MAX_VIDEO_IDS_PER_REQUEST:
             raise BacklogError("video validation page size is outside the API allowlist")
+        current = self._run_now()
         day = quota_day(current)
         timestamp = _timestamp(current)
         with self.store._lock:
@@ -829,7 +1034,7 @@ class QuotaWindowBacklog:
     def _mark_video(self, batch_id: str, video_id: str, state: str, *, remote_item_id: str | None = None, reason: str | None = None, current: datetime) -> None:
         if state not in {"inserted", "unavailable"}:
             raise BacklogError("terminal backlog state is invalid")
-        timestamp = _timestamp(current)
+        timestamp = current.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
         with self.store._lock:
             try:
                 self.store.connection.execute("BEGIN IMMEDIATE")
@@ -884,6 +1089,9 @@ class QuotaWindowBacklog:
     def _reserve(self, batch: Mapping[str, Any], policy: Mapping[str, Any], operation: str, units: int, current: datetime, *, reference_id: int | None = None, attempt_number: int = 1) -> int:
         if operation not in {"playlists.insert", "playlists.list", "playlistItems.insert", "playlistItems.list", "videos.list"}:
             raise BacklogError("backlog operation is not allowlisted")
+        if self._running_batch == str(batch["batch_id"]):
+            self._renew_lease(self._running_batch)
+            current = self._run_now()
         day = quota_day(current)
         timestamp = _timestamp(current)
         with self.store._lock:
@@ -1134,119 +1342,138 @@ class QuotaWindowBacklog:
         if remote is None:
             return None
         remote_ids = [str(item.get("video_id", "")) for item in remote]
-        expected = inserted + pending
-        if remote_ids != expected[: len(remote_ids)]:
+        expected = inserted + pending[:1]
+        if len(remote_ids) < len(inserted) or len(remote_ids) > len(inserted) + bool(pending) or remote_ids != expected[:len(remote_ids)]:
             self._update_batch(str(batch["batch_id"]), state="blocked", block_reason="playlist_item_order_diverged", updated_at=_timestamp(current))
             raise BacklogBlockedError("remote playlist items diverge from the FIFO batch prefix")
-        for position, video_id in enumerate(remote_ids):
-            remote_id = str(remote[position].get("id")) if remote[position].get("id") else None
-            if remote_id is None:
+        with self.store._lock:
+            known = self.store.connection.execute(
+                "SELECT video_id, remote_item_id FROM youtube_backlog_provenance WHERE batch_id = ? GROUP BY video_id ORDER BY MIN(reference_id)",
+                (str(batch["batch_id"]),),
+            ).fetchall()
+        for position, item in enumerate(remote):
+            remote_id = item.get("id")
+            if not isinstance(remote_id, str) or not remote_id:
+                self._update_batch(str(batch["batch_id"]), state="blocked", block_reason="playlist_item_missing_id", updated_at=_timestamp(current))
                 raise BacklogBlockedError("remote playlist item has no immutable ID")
-            self._mark_video(str(batch["batch_id"]), video_id, "inserted", remote_item_id=remote_id, current=current)
+            if position < len(known) and known[position]["remote_item_id"] != remote_id:
+                self._update_batch(str(batch["batch_id"]), state="blocked", block_reason="playlist_item_id_mismatch", updated_at=_timestamp(current))
+                raise BacklogBlockedError("remote playlist item ID changed")
+        if len(remote_ids) > len(inserted):
+            video_id = remote_ids[-1]
+            with self.store._lock:
+                attempt = self.store.connection.execute(
+                    "SELECT a.id FROM youtube_backlog_attempts a JOIN youtube_backlog_references r ON r.reference_id = a.reference_id WHERE a.batch_id = ? AND r.video_id = ? AND a.operation = 'playlistItems.insert' AND a.status IN ('dispatched', 'ambiguous', 'succeeded', 'reconciled') ORDER BY a.id DESC LIMIT 1",
+                    (str(batch["batch_id"]), video_id),
+                ).fetchone()
+            if attempt is None:
+                self._update_batch(str(batch["batch_id"]), state="blocked", block_reason="playlist_item_unexplained", updated_at=_timestamp(current))
+                raise BacklogBlockedError("remote playlist contains an unjournaled item")
+            self._mark_video(str(batch["batch_id"]), video_id, "inserted", remote_item_id=str(remote[-1]["id"]), current=current)
         return True
 
     def _insert_video(self, batch: Mapping[str, Any], video_id: str, current: datetime) -> str:
         policy = self._get_policy(str(batch["policy_fingerprint"]))
+        batch_id = str(batch["batch_id"])
         with self.store._lock:
             row = self.store.connection.execute(
                 "SELECT reference_id FROM youtube_backlog_references WHERE batch_id = ? AND video_id = ? AND state = 'allocated' ORDER BY reference_id LIMIT 1",
-                (str(batch["batch_id"]), video_id),
+                (batch_id, video_id),
             ).fetchone()
-        reference_id = int(row["reference_id"]) if row is not None else None
-        if reference_id is None:
+        if row is None:
             return "inserted"
-        with self.store._lock:
-            prior = self.store.connection.execute(
-                "SELECT COUNT(*) AS count FROM youtube_backlog_attempts WHERE batch_id = ? AND reference_id = ? AND operation = 'playlistItems.insert'",
-                (str(batch["batch_id"]), reference_id),
-            ).fetchone()
-        attempt_number = int(prior["count"]) + 1
-        try:
-            attempt_id = self._reserve(batch, policy, "playlistItems.insert", PLAYLIST_INSERT_QUOTA_UNITS, current, reference_id=reference_id, attempt_number=attempt_number)
-        except WriteQuotaError:
-            self._seal_batch(str(batch["batch_id"]), "quota_exhausted_before_next_insert", current)
-            return "paused"
-        self._attempt(attempt_id, "dispatched", current=current)
-        try:
-            response = _adapter_call(self.adapter, "insert_playlist_item", "playlist_items_insert", str(batch["playlist_id"]), video_id)
-            remote_id = _response_id(response)
-            self._attempt(attempt_id, "succeeded", remote_id=remote_id, current=current)
-            self._mark_video(str(batch["batch_id"]), video_id, "inserted", remote_item_id=remote_id, current=current)
-            return "inserted"
-        except Exception as raw_error:
-            error = _classify_adapter_error(raw_error)
-            if isinstance(error, WriterQuotaExceededError):
-                self._attempt(attempt_id, "failed", reason="quota_exhausted", current=current)
-                self._seal_batch(str(batch["batch_id"]), "quota_exhausted_during_insert", current)
-                return "paused"
-            if isinstance(error, WriterTransientError) and not error.ambiguous:
-                self._attempt(attempt_id, "failed", reason=_safe_reason(error, "transient"), current=current)
-                self._pause_batch(str(batch["batch_id"]), current, delay=error.retry_after)
-                return "paused"
-            if isinstance(error, WriterTerminalError) and error.unavailable:
-                self._attempt(attempt_id, "failed", reason=_safe_reason(error, "unavailable"), current=current)
-                self._mark_video(str(batch["batch_id"]), video_id, "unavailable", reason=_safe_reason(error, "unavailable"), current=current)
-                return "unavailable"
-            if not isinstance(error, WriterTransientError) or not error.ambiguous:
-                self._attempt(attempt_id, "failed", reason=_safe_reason(error, "playlist_item_insert_failed"), current=current)
-                self._update_batch(str(batch["batch_id"]), state="blocked", block_reason="playlist_item_insert_failed", updated_at=_timestamp(current))
-                raise BacklogBlockedError("playlist item insertion failed") from error
-            self._attempt(attempt_id, "ambiguous", reason="post_outcome_unknown", current=current)
-            remote = self._list_items(batch, policy, current)
-            if remote is None:
-                return "paused"
-            remote_ids = [str(item.get("video_id", "")) for item in remote]
-            expected = self._batch_inserted_video_ids(str(batch["batch_id"])) + self._pending_batch_video_ids(str(batch["batch_id"]))
-            if remote_ids != expected[: len(remote_ids)]:
-                self._update_batch(str(batch["batch_id"]), state="blocked", block_reason="playlist_item_order_diverged", updated_at=_timestamp(current))
-                raise BacklogBlockedError("remote playlist items diverge from the FIFO batch prefix")
-            if video_id in remote_ids:
-                index = remote_ids.index(video_id)
-                remote_id = str(remote[index].get("id")) if remote[index].get("id") else None
-                self._attempt(attempt_id, "reconciled", remote_id=remote_id, current=current)
-                self._mark_video(str(batch["batch_id"]), video_id, "inserted", remote_item_id=remote_id, current=current)
-                return "inserted"
-            # One recorded absence permits one fresh POST.  A second
-            # ambiguous absence blocks rather than blindly creating another
-            # remote item.
-            retry_number = attempt_number + 1
+        reference_id = int(row["reference_id"])
+        attempt_number = 1
+        if batch.get("block_reason") == "insert_retry_wait":
+            with self.store._lock:
+                last = self.store.connection.execute(
+                    "SELECT attempt_number FROM youtube_backlog_attempts WHERE batch_id = ? AND reference_id = ? AND operation = 'playlistItems.insert' ORDER BY id DESC LIMIT 1",
+                    (batch_id, reference_id),
+                ).fetchone()
+            if last:
+                attempt_number = int(last["attempt_number"]) + 1
+        while attempt_number <= 4:
+            current = self._run_now()
             try:
-                retry_attempt = self._reserve(
-                    batch,
-                    policy,
-                    "playlistItems.insert",
-                    PLAYLIST_INSERT_QUOTA_UNITS,
-                    current,
-                    reference_id=reference_id,
-                    attempt_number=retry_number,
-                )
+                attempt_id = self._reserve(batch, policy, "playlistItems.insert", PLAYLIST_INSERT_QUOTA_UNITS, current, reference_id=reference_id, attempt_number=attempt_number)
             except WriteQuotaError:
-                self._seal_batch(str(batch["batch_id"]), "quota_exhausted_before_ambiguous_retry", current)
+                self._seal_batch(batch_id, "quota_exhausted_before_next_insert", current)
                 return "paused"
-            self._attempt(retry_attempt, "dispatched", current=current)
+            self._attempt(attempt_id, "dispatched", current=current)
             try:
-                retry_response = _adapter_call(self.adapter, "insert_playlist_item", "playlist_items_insert", str(batch["playlist_id"]), video_id)
-                retry_id = _response_id(retry_response)
-                self._attempt(retry_attempt, "succeeded", remote_id=retry_id, current=current)
-                self._mark_video(str(batch["batch_id"]), video_id, "inserted", remote_item_id=retry_id, current=current)
-                return "inserted"
-            except Exception as retry_raw_error:
-                retry_error = _classify_adapter_error(retry_raw_error)
-                if isinstance(retry_error, WriterQuotaExceededError):
-                    self._attempt(retry_attempt, "failed", reason="quota_exhausted", current=current)
-                    self._seal_batch(str(batch["batch_id"]), "quota_exhausted_during_ambiguous_retry", current)
+                response = _adapter_call(self.adapter, "insert_playlist_item", "playlist_items_insert", str(batch["playlist_id"]), video_id)
+                remote_id = _response_id(response)
+            except Exception as raw_error:
+                current = self._run_now()
+                error = _classify_adapter_error(raw_error)
+                if isinstance(error, WriterQuotaExceededError):
+                    self._attempt(attempt_id, "failed", reason="quota_exhausted", current=current)
+                    self._seal_batch(batch_id, "quota_exhausted_during_insert", current)
                     return "paused"
-                if isinstance(retry_error, WriterTransientError):
-                    self._attempt(retry_attempt, "ambiguous" if retry_error.ambiguous else "failed", reason="post_outcome_unknown" if retry_error.ambiguous else _safe_reason(retry_error, "transient"), current=current)
-                    self._pause_batch(str(batch["batch_id"]), current, delay=retry_error.retry_after)
-                    return "paused"
-                if isinstance(retry_error, WriterTerminalError) and retry_error.unavailable:
-                    self._attempt(retry_attempt, "failed", reason=_safe_reason(retry_error, "unavailable"), current=current)
-                    self._mark_video(str(batch["batch_id"]), video_id, "unavailable", reason=_safe_reason(retry_error, "unavailable"), current=current)
+                if isinstance(error, WriterTerminalError) and error.unavailable:
+                    self._attempt(attempt_id, "failed", reason=_safe_reason(error, "unavailable"), current=current)
+                    self._mark_video(batch_id, video_id, "unavailable", reason=_safe_reason(error, "unavailable"), current=current)
                     return "unavailable"
-                self._attempt(retry_attempt, "failed", reason=_safe_reason(retry_error, "playlist_item_retry_failed"), current=current)
-                self._update_batch(str(batch["batch_id"]), state="blocked", block_reason="playlist_item_retry_failed", updated_at=_timestamp(current))
-                raise BacklogBlockedError("ambiguous playlist insertion remained absent after one retry") from retry_error
+                service_unavailable = (getattr(raw_error, "reason", None) == "SERVICE_UNAVAILABLE"
+                                       and getattr(raw_error, "status_code", None) not in {401, 403})
+                if not isinstance(error, WriterTransientError) and not service_unavailable:
+                    self._attempt(attempt_id, "failed", reason=_safe_reason(error, "playlist_item_insert_failed"), current=current)
+                    self._update_batch(batch_id, state="blocked", block_reason="playlist_item_insert_failed", updated_at=_timestamp(current))
+                    raise BacklogBlockedError("playlist item insertion failed") from error
+                ambiguous = service_unavailable or bool(getattr(error, "ambiguous", False))
+                retry_after = getattr(error, "retry_after", None) or getattr(raw_error, "retry_after", None) or 0
+                reason = _safe_reason(raw_error, _safe_reason(error, "post_outcome_unknown" if ambiguous else "transient"))
+                delay = max((30, 60, 120)[min(attempt_number - 1, 2)] if attempt_number < 4 else 0, retry_after)
+                deadline = datetime.fromtimestamp(math.ceil(current.timestamp() + delay), timezone.utc)
+                if attempt_number == 4:
+                    deadline = max(deadline, _parse_timestamp(next_quota_day(current)))
+                checkpoint = "insert_retry_wait" if attempt_number < 4 else "insert_retry_exhausted"
+                # Commit attempt and deadline together before any sleep or read.
+                with self.store._lock:
+                    try:
+                        self.store.connection.execute("BEGIN IMMEDIATE")
+                        self._attempt(attempt_id, "ambiguous" if ambiguous else "failed", reason=reason, current=current)
+                        self.store.connection.execute(
+                            "UPDATE youtube_backlog_batches SET state = 'running', block_reason = ?, next_run_at = ?, updated_at = ? WHERE batch_id = ?",
+                            (checkpoint, _timestamp(deadline), _timestamp(current), batch_id),
+                        )
+                        self.store.connection.commit()
+                    except Exception:
+                        self.store.connection.rollback()
+                        raise
+                if attempt_number < 4 and delay <= 120:
+                    self._wait_until(batch_id, deadline)
+                elif attempt_number < 4:
+                    return "paused"
+                if ambiguous:
+                    # Absence must be established after the wait, immediately before replay.
+                    if self._verify_existing_playlist(batch, self._run_now()) is None or self._reconcile_items_if_needed(batch, self._run_now()) is None:
+                        read_checkpoint = self._get_batch(batch_id)
+                        read_deadline = read_checkpoint.get("next_run_at")
+                        if read_checkpoint["state"] == "running":
+                            if read_deadline:
+                                deadline = max(deadline, _parse_timestamp(str(read_deadline)))
+                            self._update_batch(batch_id, state="running", block_reason=checkpoint, next_run_at=_timestamp(deadline))
+                        return "paused"
+                    if video_id not in self._pending_batch_video_ids(batch_id):
+                        with self.store._lock:
+                            adopted = self.store.connection.execute(
+                                "SELECT remote_item_id FROM youtube_backlog_references WHERE reference_id = ?", (reference_id,)
+                            ).fetchone()
+                        self._attempt(attempt_id, "reconciled", remote_id=str(adopted["remote_item_id"]), reason=reason, current=self._run_now())
+                        self._update_batch(batch_id, state="running")
+                        return "inserted"
+                if attempt_number == 4:
+                    return "paused"
+                attempt_number += 1
+                continue
+            # Local persistence errors after a successful POST must escape.
+            current = self._run_now()
+            self._attempt(attempt_id, "succeeded", remote_id=remote_id, current=current)
+            self._mark_video(batch_id, video_id, "inserted", remote_item_id=remote_id, current=current)
+            self._update_batch(batch_id, state="running", updated_at=_timestamp(current))
+            return "inserted"
+        return "paused"
 
     # ---- leases ------------------------------------------------------------
 
@@ -1259,7 +1486,7 @@ class QuotaWindowBacklog:
                 row = self.store.connection.execute(
                     "SELECT owner, leased_until FROM youtube_backlog_leases WHERE batch_id = ?", (batch_id,)
                 ).fetchone()
-                if row is not None and str(row["leased_until"]) > timestamp and str(row["owner"]) != self.worker_id:
+                if row is not None and str(row["leased_until"]) > timestamp:
                     raise BacklogError("backlog batch is leased by another worker")
                 self.store.connection.execute(
                     "INSERT INTO youtube_backlog_leases (batch_id, owner, leased_until, acquired_at) VALUES (?, ?, ?, ?) ON CONFLICT(batch_id) DO UPDATE SET owner = excluded.owner, leased_until = excluded.leased_until, acquired_at = excluded.acquired_at",

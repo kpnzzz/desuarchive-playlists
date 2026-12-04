@@ -20,7 +20,7 @@ extension-build:
 extension-sign-unlisted:
 	@test -n "$$WEB_EXT_API_KEY" || (echo "WEB_EXT_API_KEY is required; refusing to sign" >&2; exit 1)
 	@test -n "$$WEB_EXT_API_SECRET" || (echo "WEB_EXT_API_SECRET is required; refusing to sign" >&2; exit 1)
-	$(NODE) $(WEB_EXT) sign --source-dir extension --artifacts-dir .artifacts/web-ext --channel=unlisted --api-key "$$WEB_EXT_API_KEY" --api-secret "$$WEB_EXT_API_SECRET"
+	$(NODE) $(WEB_EXT) sign --source-dir extension --artifacts-dir .artifacts/web-ext --channel=unlisted
 
 browser-test: extension-build
 	SE_CACHE_PATH="$(CURDIR)/.tools/selenium-cache" PYTHONPATH=src $(VENV_PYTHON) -m unittest tests.test_extension_browser -v

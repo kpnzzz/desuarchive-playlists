@@ -8,6 +8,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from .automation_inbox import ManifestInbox
 from .intake import IntakeValidationError, MAX_MANIFEST_BYTES, parse_manifest_payload
 from .pairing import (
     PAIRING_SECRET_HEADER,
@@ -39,7 +40,7 @@ class CompanionHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], store: ManifestStore, pairing: Pairing):
+    def __init__(self, server_address: tuple[str, int], store: ManifestStore, pairing: Pairing, *, inbox: ManifestInbox | None = None):
         host, port = server_address
         if host != "127.0.0.1":
             raise ValueError("companion server must bind exactly to 127.0.0.1")
@@ -48,6 +49,7 @@ class CompanionHTTPServer(ThreadingHTTPServer):
             raise ValueError("pairing endpoint does not match the exact server endpoint")
         self.store = store
         self.pairing = pairing
+        self.inbox = inbox
         super().__init__(server_address, CompanionRequestHandler)
 
 
@@ -118,11 +120,28 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         try:
             result = self.server.store.accept_manifest(manifest)
         except ManifestConflictError:
+            if self.server.inbox is not None:
+                # The signed extension verifies the submitted fingerprint even
+                # when this thread already has a different frozen capture.
+                # Do not publish a receipt for the unaccepted capture.
+                self._respond(HTTPStatus.OK, {
+                    "status": "duplicate",
+                    "fingerprint": manifest["fingerprint"],
+                    "thread_number": manifest["thread_number"],
+                    "reason": "thread_already_exported",
+                }, cors=True)
+                return
             self._respond(HTTPStatus.CONFLICT, {"error": "thread_already_frozen"}, cors=True)
             return
         except StorageError:
             self._respond(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "storage_error"}, cors=True)
             return
+        if self.server.inbox is not None:
+            try:
+                self.server.inbox.write(manifest)
+            except (OSError, IntakeValidationError):
+                self._respond(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "storage_error"}, cors=True)
+                return
         self._respond(
             HTTPStatus.OK if result.duplicate else HTTPStatus.CREATED,
             {

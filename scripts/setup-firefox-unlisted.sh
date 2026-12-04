@@ -184,11 +184,283 @@ finish() {
 # Replace the example below. Set TOTAL_STAGES to match the stages you write.
 # ──────────────────────────────────────────────────────────────────────────
 
+# This wizard needs stricter input and persistence behavior than the shared
+# library provides. Keep those overrides below the shared-library marker.
+_ATOMIC_TMP=""
+_cleanup_atomic_tmp() {
+  [[ -z "${_ATOMIC_TMP:-}" ]] || rm -f -- "$_ATOMIC_TMP"
+}
+trap '_cleanup_atomic_tmp' EXIT
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+
+_input_eof() {
+  printf '\nInput ended while %s; exiting safely without continuing.\n' "$1" >&2
+  exit 1
+}
+
+_read_input() {
+  local target="$1" context="$2" hidden="${3:-false}" _read_buffer
+  if [[ "$hidden" == true ]]; then
+    if ! IFS= read -r -s _read_buffer; then
+      printf '\n'
+      _input_eof "$context"
+    fi
+    printf '\n'
+  elif ! IFS= read -r _read_buffer; then
+    _input_eof "$context"
+  fi
+  printf -v "$target" '%s' "$_read_buffer"
+}
+
+# External GUI handlers can block while they start. Keep the prompt usable and
+# detach both standard input and output from the child process.
+open_url() {
+  local url="$1" opener=""
+  printf '  %s↗ opening%s %s\n' "$GREEN" "$RESET" "$url"
+  if [[ "$url" == about:* ]]; then
+    warn "Firefox internal page; enter this in Firefox's address bar: $url"
+    return 0
+  fi
+  if command -v wslview >/dev/null 2>&1; then
+    opener=$(command -v wslview)
+  elif command -v explorer.exe >/dev/null 2>&1; then
+    opener=$(command -v explorer.exe)
+  elif command -v xdg-open >/dev/null 2>&1; then
+    opener=$(command -v xdg-open)
+  elif command -v open >/dev/null 2>&1; then
+    opener=$(command -v open)
+  else
+    warn "couldn't open a browser; visit it manually: $url"
+    return 0
+  fi
+  nohup "$opener" "$url" </dev/null >/dev/null 2>&1 &
+}
+
+pause() {
+  local ignored
+  printf '  %s%s%s ' "$DIM" "${1:-Press Enter to continue}" "$RESET"
+  _read_input ignored "${1:-the confirmation prompt}"
+}
+
+confirm() {
+  local reply=""
+  printf '  %s? %s [y/N] ' "$YELLOW" "$1"
+  _read_input reply "$1"
+  [[ "$reply" =~ ^[Yy] ]]
+}
+
+# Read the private key/value file as data only. Never source or eval it.
+_existing() {
+  local key="$1" line value="" found=false
+  [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] || return 1
+  case "$key" in
+    WEB_EXT_API_KEY|WEB_EXT_API_SECRET|SIGNED_XPI|MOZ_EXTENSION_ORIGIN|COMPANION_ENDPOINT|PAIRING_FILE) ;;
+    *) return 1 ;;
+  esac
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$key="* ]]; then
+      value="${line#*=}"
+      found=true
+    fi
+  done < "$ENV_FILE"
+  [[ "$found" == true ]] || return 1
+  printf '%s' "$value"
+}
+
+_validate_pairing_origin() {
+  [[ "$1" =~ ^moz-extension://[A-Za-z0-9._-]+$ ]]
+}
+
+_validate_pairing_endpoint() {
+  local value="$1" port
+  [[ "$value" =~ ^http://127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || return 1
+  port="${BASH_REMATCH[1]}"
+  (( 10#$port >= 1 && 10#$port <= 65535 ))
+}
+
+_validate_pairing_path() {
+  local value="$1" parent mode
+  [[ "$value" == /* && "$value" != / ]] || return 1
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || return 1
+  [[ ! "$value" =~ (^|/)\.\.?(/|$) ]] || return 1
+  [[ ! -L "$value" && ( ! -e "$value" || -f "$value" ) ]] || return 1
+  parent="${value%/*}"
+  [[ -n "$parent" ]] || parent=/
+  [[ ! -L "$parent" && ( ! -e "$parent" || -d "$parent" ) ]] || return 1
+  if [[ -d "$parent" ]]; then
+    mode=$(stat -c '%a' -- "$parent" 2>/dev/null) || return 1
+    (( (8#$mode & 077) == 0 )) || return 1
+  fi
+  if [[ -f "$value" ]]; then
+    mode=$(stat -c '%a' -- "$value" 2>/dev/null) || return 1
+    (( (8#$mode & 077) == 0 )) || return 1
+  fi
+}
+
+_validate_env_entry() {
+  local key="$1" value="$2"
+  case "$key" in
+    WEB_EXT_API_KEY|WEB_EXT_API_SECRET|SIGNED_XPI|MOZ_EXTENSION_ORIGIN|COMPANION_ENDPOINT|PAIRING_FILE) ;;
+    *) return 1 ;;
+  esac
+  [[ -n "$value" && "$value" != *$'\n'* && "$value" != *$'\r'* ]]
+}
+
+# Update one or more known fields in one mode-0600 same-directory rename.
+write_env_batch() {
+  local assignment key value drop_keys="" env_dir env_name i
+  local -a keys=() values=()
+  for assignment in "$@"; do
+    [[ "$assignment" == *=* ]] || {
+      warn "refusing an invalid local setting"
+      return 1
+    }
+    key="${assignment%%=*}"
+    value="${assignment#*=}"
+    if ! _validate_env_entry "$key" "$value"; then
+      warn "refusing an empty or invalid local setting: $key"
+      return 1
+    fi
+    keys+=("$key")
+    values+=("$value")
+    [[ -z "$drop_keys" ]] && drop_keys="$key" || drop_keys="$drop_keys,$key"
+  done
+  [[ ! -L "$ENV_FILE" ]] || {
+    warn "refusing to replace a symbolic-link credentials file"
+    return 1
+  }
+  env_dir="$(dirname -- "$ENV_FILE")"
+  env_name="$(basename -- "$ENV_FILE")"
+  [[ -d "$env_dir" ]] || {
+    warn "the local settings directory does not exist: $env_dir"
+    return 1
+  }
+  _ATOMIC_TMP=$(mktemp "$env_dir/.${env_name}.tmp.XXXXXX") || {
+    warn "could not create a private temporary settings file"
+    return 1
+  }
+  if [[ -f "$ENV_FILE" ]]; then
+    awk -v drop="$drop_keys" '
+      BEGIN { count = split(drop, keys, ",") }
+      {
+        separator = index($0, "=")
+        if (separator > 0) {
+          key = substr($0, 1, separator - 1)
+          for (i = 1; i <= count; i++) if (key == keys[i]) next
+        }
+        print
+      }
+    ' "$ENV_FILE" > "$_ATOMIC_TMP" || return 1
+  fi
+  for (( i = 0; i < ${#keys[@]}; i++ )); do
+    printf '%s=%s\n' "${keys[i]}" "${values[i]}" >> "$_ATOMIC_TMP" || return 1
+  done
+  chmod 600 "$_ATOMIC_TMP" || return 1
+  mv -f -- "$_ATOMIC_TMP" "$ENV_FILE" || return 1
+  _ATOMIC_TMP=""
+  for key in "${keys[@]}"; do
+    WRITTEN_ENV+=("$key")
+    printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
+  done
+}
+
+write_env() {
+  write_env_batch "$1=$2"
+}
+
+ask_secret() {
+  local key="$1" prompt="$2" current input
+  current=$(_existing "$key" || true)
+  while :; do
+    if [[ -n "$current" ]]; then
+      printf '  %s%s%s %s[Enter keeps current]%s ' "$BOLD" "$prompt" "$RESET" "$DIM" "$RESET"
+    else
+      printf '  %s%s%s ' "$BOLD" "$prompt" "$RESET"
+    fi
+    _read_input input "$prompt" true
+    if [[ -z "$input" ]]; then
+      if [[ -n "$current" ]]; then
+        input="$current"
+      else
+        warn "this credential cannot be blank; enter it or press Ctrl-C to stop"
+        continue
+      fi
+    fi
+    printf -v "$key" '%s' "$input"
+    return
+  done
+}
+
+ask() {
+  local key="$1" prompt="$2" current default_name default_value input valid=true
+  current=$(_existing "$key" || true)
+  printf -v default_name 'DEFAULT_%s' "$key"
+  default_value="${!default_name:-}"
+  [[ -n "$current" ]] && default_value="$current"
+  while :; do
+    if [[ -n "$default_value" ]]; then
+      printf '  %s%s%s %s[Enter keeps %s]%s ' "$BOLD" "$prompt" "$RESET" "$DIM" "$default_value" "$RESET"
+    else
+      printf '  %s%s%s ' "$BOLD" "$prompt" "$RESET"
+    fi
+    _read_input input "$prompt"
+    if [[ -z "$input" ]]; then
+      if [[ -n "$default_value" ]]; then
+        input="$default_value"
+      else
+        warn "this value cannot be blank; enter it or press Ctrl-C to stop"
+        continue
+      fi
+    fi
+    case "$key" in
+      MOZ_EXTENSION_ORIGIN) _validate_pairing_origin "$input" || valid=false ;;
+      COMPANION_ENDPOINT) _validate_pairing_endpoint "$input" || valid=false ;;
+      PAIRING_FILE) _validate_pairing_path "$input" || valid=false ;;
+      *) ;;
+    esac
+    if [[ "$valid" != true ]]; then
+      warn "invalid $key; check the exact value and try again"
+      valid=true
+      continue
+    fi
+    printf -v "$key" '%s' "$input"
+    return
+  done
+}
+
 umask 077
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
 ENV_FILE="$REPO_ROOT/.firefox-unlisted.env"
 TOTAL_STAGES=8
+DEFAULT_COMPANION_ENDPOINT="http://127.0.0.1:8765"
+DEFAULT_PAIRING_FILE="$HOME/.config/desuarchive-playlists/pairing.json"
+
+usage() {
+  printf 'Usage: %s [--resume-stage-5 <inspected-build.zip> <signed.xpi>]\n' "$0"
+}
+RESUME_STAGE_5=false
+case "$#:${1:-}" in
+  0:) ;;
+  1:--help) usage; exit 0 ;;
+  3:--resume-stage-5)
+    RESUME_STAGE_5=true
+    BUILD_PACKAGE="$2"
+    SIGNED_XPI="$3"
+    # Prefix relative names before handing them to any command, including unzip.
+    [[ "$BUILD_PACKAGE" == /* ]] || BUILD_PACKAGE="$PWD/$BUILD_PACKAGE"
+    [[ "$SIGNED_XPI" == /* ]] || SIGNED_XPI="$PWD/$SIGNED_XPI"
+    for artifact in "$BUILD_PACKAGE" "$SIGNED_XPI"; do
+      if [[ -z "$artifact" || "$artifact" == *$'\n'* || "$artifact" == *$'\r'* || ! -f "$artifact" || ! -r "$artifact" ]]; then
+        warn "artifact path must name a readable regular file: $artifact"
+        exit 1
+      fi
+    done
+    ;;
+  *) usage >&2; exit 2 ;;
+esac
 if [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
   PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
 else
@@ -199,6 +471,43 @@ if [[ -z "$PYTHON_BIN" ]]; then
   exit 1
 fi
 
+_validate_packages() {
+  local artifacts_dir="${BUILD_ARTIFACT_DIR:-}"
+  local archive
+  command -v unzip >/dev/null 2>&1 || {
+    warn "unzip is required to inspect the package; refusing to sign"
+    return 1
+  }
+  local -a packages=()
+  if [[ "$RESUME_STAGE_5" == true ]]; then
+    packages=("$BUILD_PACKAGE")
+  else
+    [[ -d "$artifacts_dir" ]] || {
+      warn "the build did not create .artifacts/web-ext; refusing to sign"
+      return 1
+    }
+    mapfile -d '' packages < <(find "$artifacts_dir" -maxdepth 1 -type f \( -name '*.xpi' -o -name '*.zip' \) -print0)
+    if (( ${#packages[@]} != 1 )); then
+      warn "the build must produce exactly one XPI/ZIP package; refusing to sign"
+      return 1
+    fi
+    BUILD_PACKAGE="${packages[0]}"
+  fi
+  BUILD_SHA256=$("$PYTHON_BIN" -c 'import hashlib, sys; print(hashlib.file_digest(open(sys.argv[1], "rb"), "sha256").hexdigest())' "$BUILD_PACKAGE") || return 1
+  for archive in "${packages[@]}"; do
+    if unzip -Z1 "$archive" | grep -aEq '(^|/)(\.env([^/]*|/)|[^/]*\.sqlite[0-9]*|credentials\.json|token\.json|[^/]*client[_-]?secret[^/]*|state\.sqlite[0-9]*|\.git/|\.artifacts/)' ; then
+      warn "package contains a local credential, database, environment, state, or repository path; refusing to sign"
+      return 1
+    fi
+    if unzip -p "$archive" 2>/dev/null | grep -aEq 'WEB_EXT_API_(KEY|SECRET)|client_secret|refresh_token|sqlite[0-9]*' ; then
+      warn "package content contains a credential or local-state marker; refusing to sign"
+      return 1
+    fi
+  done
+}
+
+
+if [[ "$RESUME_STAGE_5" == false ]]; then
 # Prefer the repository-pinned Node/npm pair when it is available.  npm's
 # launcher uses `env node`, so keep the matching bin directory at the front of
 # PATH for every npm child process without changing the caller's environment.
@@ -230,55 +539,37 @@ fi
 
 banner "Firefox unlisted extension setup"
 
-stage "AMO developer account and unlisted signing access"
-say "Create or use a Mozilla Add-ons developer account; this workflow signs an unlisted XPI for your account without publishing it publicly."
+stage "Create or confirm your AMO developer account"
+say "Create or use a Mozilla Add-ons developer account. This workflow signs an unlisted XPI for your account without publishing it publicly."
 open_url "https://addons.mozilla.org/developers/"
-step "Sign in, open the developer/API credentials area, and create credentials for web-ext signing. Keep the API key and secret available for the next stage."
-pause "When your AMO developer account and signing credentials are ready, press Enter."
+step "Sign in or finish creating your account. The next stage opens Mozilla's API credentials page and captures the signing key and secret."
+pause "When your AMO account is ready, press Enter to continue to API credentials."
 
 stage "Capture AMO credentials locally"
 say "Enter the AMO credentials silently. They are written only to the ignored, mode-600 local environment file."
+open_url "https://addons.mozilla.org/developers/addon/api/key/"
+step "On the AMO API credentials page, create credentials for web-ext signing, then enter the API key and secret below."
 ask_secret WEB_EXT_API_KEY "AMO API key:"
 ask_secret WEB_EXT_API_SECRET "AMO API secret:"
-write_env WEB_EXT_API_KEY "$WEB_EXT_API_KEY"
-write_env WEB_EXT_API_SECRET "$WEB_EXT_API_SECRET"
-chmod 600 "$ENV_FILE"
+write_env_batch "WEB_EXT_API_KEY=$WEB_EXT_API_KEY" "WEB_EXT_API_SECRET=$WEB_EXT_API_SECRET"
 note "The credentials are never printed and are not sent to GitHub or committed."
 
 stage "Run local checks and build"
-say "Run the extension tests, lint, and local XPI build before any external signing."
-if ! (cd -- "$REPO_ROOT" && PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" test && PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" run lint && PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" run build -- --overwrite-dest); then
+say "Run the extension tests and lint, then build a fresh XPI in an isolated local directory before any external signing."
+ARTIFACTS_ROOT="$REPO_ROOT/.artifacts/web-ext"
+mkdir -p "$ARTIFACTS_ROOT"
+BUILD_ARTIFACT_DIR=$(mktemp -d "$ARTIFACTS_ROOT/build.XXXXXX") || {
+  warn "could not create an isolated directory for this build"
+  exit 1
+}
+if ! (cd -- "$REPO_ROOT" && PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" test && \
+  PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" run lint && \
+  PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" exec -- web-ext build \
+    --source-dir extension --artifacts-dir "$BUILD_ARTIFACT_DIR" --overwrite-dest); then
   warn "local checks/build failed; refusing to continue to external signing"
   exit 1
 fi
 
-_validate_packages() {
-  local artifacts_dir="$REPO_ROOT/.artifacts/web-ext"
-  local found=0 archive
-  command -v unzip >/dev/null 2>&1 || {
-    warn "unzip is required to inspect the package; refusing to sign"
-    return 1
-  }
-  [[ -d "$artifacts_dir" ]] || {
-    warn "the build did not create .artifacts/web-ext; refusing to sign"
-    return 1
-  }
-  while IFS= read -r -d '' archive; do
-    found=1
-    if unzip -Z1 "$archive" | grep -aEq '(^|/)(\.env([^/]*|/)|[^/]*\.sqlite[0-9]*|credentials\.json|token\.json|[^/]*client[_-]?secret[^/]*|state\.sqlite[0-9]*|\.git/|\.artifacts/)' ; then
-      warn "package contains a local credential, database, environment, state, or repository path; refusing to sign"
-      return 1
-    fi
-    if unzip -p "$archive" 2>/dev/null | grep -aEq 'WEB_EXT_API_(KEY|SECRET)|client_secret|refresh_token|sqlite[0-9]*' ; then
-      warn "package content contains a credential or local-state marker; refusing to sign"
-      return 1
-    fi
-  done < <(find "$artifacts_dir" -maxdepth 1 -type f \( -name '*.xpi' -o -name '*.zip' \) -print0)
-  if (( ! found )); then
-    warn "no XPI/ZIP package was produced under .artifacts/web-ext; refusing to sign"
-    return 1
-  fi
-}
 
 if ! _validate_packages; then
   exit 1
@@ -302,16 +593,124 @@ if ! confirm "Sign this local extension as an unlisted XPI with Mozilla now?"; t
   warn "Signing was skipped. Re-run this stage after reviewing the package."
   exit 0
 fi
-if ! (export WEB_EXT_API_KEY WEB_EXT_API_SECRET; cd -- "$REPO_ROOT"; PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" run sign:unlisted); then
+SIGN_ARTIFACT_DIR=$(mktemp -d "$REPO_ROOT/.artifacts/web-ext/signing.XXXXXX") || {
+  warn "could not create a private output directory for this signing attempt"
+  exit 1
+}
+if ! (export WEB_EXT_API_KEY WEB_EXT_API_SECRET; cd -- "$REPO_ROOT"; PATH="$NODE_BIN_DIR:$PATH" "$NPM_BIN" exec -- web-ext sign \
+  --source-dir extension --artifacts-dir "$SIGN_ARTIFACT_DIR" --channel=unlisted); then
   warn "Mozilla signing failed; no signed artifact was accepted"
   exit 1
 fi
-SIGNED_XPI=$(find "$REPO_ROOT/.artifacts/web-ext" -maxdepth 1 -type f -name '*.xpi' -print -quit)
-if [[ -z "$SIGNED_XPI" ]]; then
-  warn "web-ext did not produce an XPI under .artifacts/web-ext."
+mapfile -d '' SIGNED_XPIS < <(find "$SIGN_ARTIFACT_DIR" -maxdepth 1 -type f -name '*.xpi' -print0)
+if (( ${#SIGNED_XPIS[@]} != 1 )); then
+  warn "this signing attempt must produce exactly one XPI; refusing ambiguous or missing output"
   exit 1
 fi
-write_env SIGNED_XPI "$SIGNED_XPI"
+SIGNED_XPI="${SIGNED_XPIS[0]}"
+else
+  if ! _validate_packages; then
+    exit 1
+  fi
+  # There is no saved pre-signing digest for a retained build; protect the
+  # package from changes between the current inspection and verification.
+  _STAGE_INDEX=4
+fi
+if ! "$PYTHON_BIN" - "$REPO_ROOT/extension/manifest.json" "$BUILD_PACKAGE" "$SIGNED_XPI" "$BUILD_SHA256" <<'PY'
+import decimal
+import hashlib
+import json
+import sys
+import zipfile
+
+source_path, build_path, xpi_path, build_sha256 = sys.argv[1:]
+required_signatures = {
+    "meta-inf/manifest.mf",
+    "meta-inf/mozilla.sf",
+    "meta-inf/mozilla.rsa",
+}
+cose_signatures = {"META-INF/cose.manifest", "META-INF/cose.sig"}
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"manifest contains duplicate key: {key}")
+        result[key] = value
+    return result
+
+def invalid_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+def parse_manifest(data):
+    return json.loads(
+        data, object_pairs_hook=unique_object, parse_constant=invalid_constant,
+        parse_float=decimal.Decimal,
+    )
+
+def same_json(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_json(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+def payload(package):
+    entries = package.infolist()
+    names = [entry.filename.casefold() for entry in entries]
+    if len(names) != len(set(names)):
+        raise ValueError("archive contains ambiguous duplicate entries")
+    if package.testzip() is not None:
+        raise ValueError("archive failed its integrity check")
+    return {
+        entry.filename: package.read(entry)
+        for entry in entries
+        if not entry.is_dir() and entry.filename.casefold() not in required_signatures
+        and entry.filename not in cose_signatures
+    }
+
+try:
+    with open(build_path, "rb") as build_file:
+        if hashlib.file_digest(build_file, "sha256").hexdigest() != build_sha256:
+            raise ValueError("inspected build changed before XPI validation")
+    with open(source_path, encoding="utf-8") as source_file:
+        source = parse_manifest(source_file.read())
+    expected_id = source["browser_specific_settings"]["gecko"]["id"]
+    expected_version = source["version"]
+    with zipfile.ZipFile(build_path) as built, zipfile.ZipFile(xpi_path) as package:
+        names = {name.casefold() for name in package.namelist()}
+        built_payload = payload(built)
+        signed_payload = payload(package)
+        if "manifest.json" not in names:
+            raise ValueError("XPI is missing manifest.json")
+        present_cose = cose_signatures.intersection(package.namelist())
+        if present_cose and present_cose != cose_signatures:
+            raise ValueError("XPI has an incomplete COSE signature pair")
+        manifest = parse_manifest(package.read("manifest.json"))
+        built_manifest = parse_manifest(built_payload.pop("manifest.json"))
+        signed_payload.pop("manifest.json")
+        actual_id = manifest["browser_specific_settings"]["gecko"]["id"]
+        if not same_json(actual_id, expected_id) or not same_json(manifest.get("version"), expected_version):
+            raise ValueError("XPI identity or version does not match the current extension")
+        if not required_signatures.issubset(names):
+            raise ValueError("XPI is missing Mozilla META-INF signing entries")
+        if not same_json(built_manifest, manifest) or built_payload != signed_payload:
+            raise ValueError("XPI non-signature payload differs from the inspected build")
+except (KeyError, TypeError, UnicodeError, OSError, ValueError, zipfile.BadZipFile) as error:
+    print(f"Signed XPI validation failed: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+then
+  warn "the signed artifact failed identity, version, signature, or payload validation"
+  exit 1
+fi
+if [[ "$RESUME_STAGE_5" == false ]]; then
+  write_env SIGNED_XPI "$SIGNED_XPI"
+else
+  banner "Firefox unlisted extension setup"
+fi
 
 stage "Install the signed XPI"
 say "Install the generated XPI in Firefox without publishing it."
@@ -326,27 +725,23 @@ open_url "about:addons"
 pause "After the restart/persistence check succeeds, press Enter."
 
 stage "Capture the permanent origin and rotate pairing"
-say "The stable Firefox ID in the manifest gives this installation a permanent moz-extension origin. Capture it, rotate the companion pairing, and save the new pairing in the extension options."
-ask MOZ_EXTENSION_ORIGIN "Permanent moz-extension origin (for example moz-extension://…):"
-if [[ "$MOZ_EXTENSION_ORIGIN" != moz-extension://* ]]; then
-  warn "The origin must start with moz-extension://; refusing to rotate pairing."
-  exit 1
-fi
+say "Open the installed extension's Options page and copy the readonly Extension origin field. It is the actual moz-extension:// origin, not the Gecko add-on ID."
+step "If needed, inspect about:debugging → This Firefox and open the extension's Options page there. Use its readonly Extension origin field, not the Gecko add-on ID."
+step "Firefox internal pages are entered manually in Firefox's address bar; the wizard will not try to launch an about: URL."
+ask MOZ_EXTENSION_ORIGIN "Permanent moz-extension origin:"
 ask COMPANION_ENDPOINT "Loopback companion endpoint (for example http://127.0.0.1:8765):"
 ask PAIRING_FILE "Private pairing file path:"
-write_env MOZ_EXTENSION_ORIGIN "$MOZ_EXTENSION_ORIGIN"
-write_env COMPANION_ENDPOINT "$COMPANION_ENDPOINT"
-write_env PAIRING_FILE "$PAIRING_FILE"
-mkdir -p "$(dirname -- "$PAIRING_FILE")"
 PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -m desuarchive_playlists pairing rotate \
   --pairing-file "$PAIRING_FILE" --endpoint "$COMPANION_ENDPOINT" \
   --extension-origin "$MOZ_EXTENSION_ORIGIN" > /dev/null
+write_env_batch "MOZ_EXTENSION_ORIGIN=$MOZ_EXTENSION_ORIGIN" \
+  "COMPANION_ENDPOINT=$COMPANION_ENDPOINT" "PAIRING_FILE=$PAIRING_FILE"
 step "Open the installed extension's options page, copy the exact endpoint, and paste the new pairing secret from the private pairing record; save it in extension storage."
 note "The pairing command output was redirected so the secret was not printed by this wizard."
 pause "After the new pairing is saved in the extension, press Enter."
 
 stage "Explicit-click transfer smoke test"
-say "Start the local companion, open one complete Desuarchive thread, and use the extension's explicit extraction/transfer click."
+say "Start or restart the local companion with the rotated pairing, open one complete Desuarchive thread, and use the extension's explicit extraction/transfer click."
 step "Confirm the extension shows the expected preview and the companion accepts exactly one manifest for the paired origin."
 step "Confirm no archive crawl occurs and no YouTube playlist write is attempted by this smoke test."
 pause "After the explicit-click transfer smoke test succeeds, press Enter."

@@ -7,7 +7,7 @@
     "test": "node --test tests-js/*.test.js",
     "lint": "web-ext lint --source-dir extension",
     "build": "web-ext build --source-dir extension --artifacts-dir .artifacts/web-ext",
-    "sign:unlisted": "test -n \"$WEB_EXT_API_KEY\" && test -n \"$WEB_EXT_API_SECRET\" && web-ext sign --source-dir extension --artifacts-dir .artifacts/web-ext --channel=unlisted --api-key \"$WEB_EXT_API_KEY\" --api-secret \"$WEB_EXT_API_SECRET\""
+    "sign:unlisted": "test -n \"$WEB_EXT_API_KEY\" && test -n \"$WEB_EXT_API_SECRET\" && web-ext sign --source-dir extension --artifacts-dir .artifacts/web-ext --channel=unlisted"
   },
   "devDependencies": {
     "web-ext": "10.5.0"

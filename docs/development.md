@@ -46,7 +46,9 @@ make browser-test
 No test navigates to Desuarchive or an archive asset URL, and the extension has
 no background/content script that can extract before the popup's Extract click.
 
-## Local companion
+## Inspect a local capture
+
+See [worker and Firefox setup](setup.md) for installation and operation.
 
 Create one exact loopback pairing record, then paste its JSON values into the
 extension's options page:
@@ -58,13 +60,13 @@ PYTHONPATH=src python3 -m desuarchive_playlists pair \
   --extension-origin moz-extension://<installed-extension-id>
 ```
 
-Start the intake service and inspect or export immutable, still-unapproved
-manifests with:
+To test intake during development, start the worker without write flags. Use
+a separate terminal to inspect or export captured manifests.
 
 ```sh
 PYTHONPATH=src python3 -m desuarchive_playlists init \
   --database ~/.local/state/desuarchive-playlists/state.sqlite3
-PYTHONPATH=src python3 -m desuarchive_playlists serve \
+PYTHONPATH=src python3 -m desuarchive_playlists local-app \
   --pairing-file ~/.config/desuarchive-playlists/pairing.json \
   --database ~/.local/state/desuarchive-playlists/state.sqlite3
 PYTHONPATH=src python3 -m desuarchive_playlists list \
@@ -198,6 +200,12 @@ The channel/video read commands derive the active predefined profile from the
 local OAuth metadata, so they continue to work under the force-ssl grant while
 still rejecting a keyring/metadata mismatch.  Reauthorize with the default
 read profile to return to the read-only acceptance path.
+
+## Standby worker and dashboard
+
+The [worker setup guide](setup.md) covers the private inbox, loopback
+dashboard, policy approval, systemd controls, and start and stop commands.
+The manual commands below are available for inspection and troubleshooting.
 
 ## Quota-window backlog (Slice 6)
 

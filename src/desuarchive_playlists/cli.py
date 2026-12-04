@@ -10,10 +10,9 @@ import stat
 import sys
 import tempfile
 
-from .http import CompanionHTTPServer
 from .manifest import canonical_json
 from .oauth import DesktopOAuth, OAuthError, TokenStore
-from .pairing import Pairing, PairingError, read_pairing, write_pairing
+from .pairing import Pairing, PairingError, write_pairing
 from .privacy import build_privacy_notice
 from .storage import ApprovalRecord, ChannelApprovalRecord, ManifestStore, StorageError
 from .youtube import AuthorizedYouTubeClient, OAUTH_PROFILE_READ, OAUTH_PROFILE_WRITE, YouTubeError, YouTubeReadService
@@ -38,9 +37,15 @@ def build_parser() -> argparse.ArgumentParser:
     rotate = pairing_commands.add_parser("rotate", help="atomically rotate the pairing secret")
     _add_pairing_arguments(rotate)
 
-    serve = subparsers.add_parser("serve", help="serve the authenticated loopback intake")
-    serve.add_argument("--pairing-file", type=Path, required=True)
-    serve.add_argument("--database", type=Path, required=True)
+    app = subparsers.add_parser("local-app", help="run the Firefox inbox, standby worker, and local dashboard")
+    app.add_argument("--pairing-file", type=Path, required=True)
+    _add_database_argument(app)
+    app.add_argument("--inbox", type=Path, help="private folder (default: inbox next to the database)")
+    app.add_argument("--dashboard-port", type=int, default=8766)
+    app.add_argument("--poll-seconds", type=float, default=2)
+    app.add_argument("--policy-fingerprint", help="exact approved standing policy for unattended writes")
+    app.add_argument("--enable-writes", action="store_true", help="enable unattended writes under the selected standing policy")
+    app.add_argument("--keyring-service", default="desuarchive-playlists.youtube")
 
     listing = subparsers.add_parser("list", help="list stored immutable manifests")
     listing.add_argument("--database", type=Path, required=True)
@@ -332,19 +337,22 @@ def main(argv: list[str] | None = None) -> int:
                 return _rotate_pairing(args)
             parser.error("unknown pairing command")
 
-        if args.command == "serve":
-            pairing = read_pairing(args.pairing_file)
-            store = ManifestStore(args.database)
-            server = None
+        if args.command == "local-app":
+            from .automation_app import run_local_app
+
             try:
-                server = CompanionHTTPServer(("127.0.0.1", _endpoint_port(pairing.endpoint)), store, pairing)
-                server.serve_forever()
+                run_local_app(
+                    database=args.database,
+                    pairing_file=args.pairing_file,
+                    inbox_dir=args.inbox if args.inbox is not None else args.database.parent / "inbox",
+                    policy_fingerprint=args.policy_fingerprint,
+                    writes_enabled=args.enable_writes,
+                    dashboard_port=args.dashboard_port,
+                    poll_seconds=args.poll_seconds,
+                    keyring_service=args.keyring_service,
+                )
             except KeyboardInterrupt:
                 return 0
-            finally:
-                if server is not None:
-                    server.server_close()
-                store.close()
             return 0
 
         if args.command == "list":
@@ -808,6 +816,24 @@ def _print_backlog(value: object, output_format: str) -> None:
         print(f"Window capacity: {value.get('window_capacity', 0)}; required units: {value.get('window_required_units')}")
         if value.get("playlist_ids"):
             print(f"Playlist IDs: {', '.join(str(item) for item in value['playlist_ids'])}")
+        if value.get("next_run_at"):
+            print(f"Next eligible run: {value['next_run_at']}")
+        for batch in value.get("batches") or []:
+            if not isinstance(batch, dict) or not (
+                batch.get("state") in {"blocked", "paused"}
+                or batch.get("block_reason")
+                or batch.get("next_run_at")
+            ):
+                continue
+            print(f"Batch: {batch.get('batch_id') or 'unknown'} (state: {batch.get('state') or 'unknown'})")
+            if batch.get("playlist_title"):
+                print(f"  Playlist: {batch['playlist_title']}")
+            if batch.get("playlist_id"):
+                print(f"  Playlist ID: {batch['playlist_id']}")
+            if batch.get("block_reason"):
+                print(f"  Reason: {batch['block_reason']}")
+            if batch.get("next_run_at"):
+                print(f"  Next eligible run: {batch['next_run_at']}")
     if "playlist_ids" in value and "ready" not in value:
         print(f"Thread: {value.get('thread_number')}")
         print(f"Playlist IDs: {', '.join(str(item) for item in value['playlist_ids']) or 'none'}")
@@ -838,12 +864,6 @@ def _print_status(status: dict[str, object]) -> None:
     print(f"YouTube read quota used: {quota['units_used']} units")
     print(f"Retention records: {len(retention)}")
     print(f"Stored manifests: {len(manifests)}")
-
-
-def _endpoint_port(endpoint: str) -> int:
-    from urllib.parse import urlsplit
-
-    return urlsplit(endpoint).port or 0
 
 
 def _safe_error(error: BaseException) -> str:

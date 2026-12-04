@@ -10,7 +10,9 @@ from desuarchive_playlists.manifest import canonical_json, fingerprint_manifest
 from desuarchive_playlists.storage import MIGRATIONS, ManifestStore, WritePlanError
 from desuarchive_playlists.youtube import ChannelCandidate, VideoValidation, YouTubeHTTPError, YouTubePage, YOUTUBE_WRITE_SCOPE
 from desuarchive_playlists.youtube_backlog import (
+    BacklogApprovalError,
     BacklogBlockedError,
+    BacklogError,
     QuotaWindowBacklog,
     maximum_window_videos,
     required_window_units,
@@ -20,6 +22,26 @@ from tests.test_youtube import manifest_with_videos
 
 
 NOW = datetime(2026, 9, 19, 17, 45, tzinfo=timezone.utc)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = NOW
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
+def _manager(store, adapter, **kwargs):
+    clock = FakeClock()
+    manager = QuotaWindowBacklog(store, adapter, clock=clock, sleeper=clock.sleep, **kwargs)
+    manager.fake_clock = clock
+    return manager
 
 
 class FakeBacklogAdapter:
@@ -99,6 +121,315 @@ def _ready_store(path: Path, count: int = 2, *, thread_number: str = "920000001"
 
 
 class BacklogTests(unittest.TestCase):
+    def test_recovery_rejects_unsafe_states_and_remote_prefixes(self):
+        cases = ('short', 'extension', 'order', 'item_id', 'missing_item_id', 'allocated_id', 'public', 'wrong_playlist', 'reason', 'reference', 'terminal', 'unapproved', 'lease', 'active_batch', 'quota', 'read_error', 'repeated_page')
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                store, manifest = _ready_store(Path(directory) / 'state.sqlite3', 3)
+                try:
+                    adapter = FakeBacklogAdapter()
+                    manager = _manager(store, adapter, worker_id='test')
+                    policy = manager.prepare_policy('UC-window', 'UC-window', daily_quota_limit=251, quota_reserve=50, validation_freshness='prior_accepted')
+                    fp = policy['policy_fingerprint']
+                    manager.approve_policy(fp, fp)
+                    manager.enqueue_manifest(manifest['fingerprint'])
+                    batch_id = manager.run_window(max_operations=1)['batches'][0]['batch_id']
+                    batch = manager._get_batch(batch_id)
+                    pending = store.connection.execute("SELECT reference_id, video_id FROM youtube_backlog_references WHERE batch_id = ? AND state = 'allocated' ORDER BY reference_id", (batch_id,)).fetchall()
+                    attempt = manager._reserve(batch, manager._get_policy(fp), 'playlistItems.insert', 50, NOW, reference_id=pending[0]['reference_id'])
+                    manager._attempt(attempt, 'failed', reason='SERVICE_UNAVAILABLE', current=NOW)
+                    manager._update_batch(batch_id, state='blocked', block_reason='playlist_item_insert_failed')
+                    playlist_id = 'PL-window'
+                    if case == 'short':
+                        adapter.items.clear()
+                    elif case == 'extension':
+                        adapter.items.extend({'id': f'PI-{i}', 'video_id': row['video_id']} for i, row in enumerate(pending, 1))
+                    elif case == 'order':
+                        adapter.items[0]['video_id'] = pending[0]['video_id']
+                    elif case == 'item_id':
+                        adapter.items[0]['id'] = 'PI-changed'
+                    elif case == 'missing_item_id':
+                        adapter.items[0]['id'] = ''
+                    elif case == 'allocated_id':
+                        store.connection.execute('UPDATE youtube_backlog_references SET remote_item_id = ? WHERE reference_id = ?', ('PI-unexplained', pending[0]['reference_id']))
+                    elif case == 'public':
+                        adapter.playlist['privacy_status'] = 'public'
+                    elif case == 'wrong_playlist':
+                        playlist_id = 'PL-other'
+                    elif case == 'reason':
+                        store.connection.execute("UPDATE youtube_backlog_attempts SET reason = 'other' WHERE id = ?", (attempt,))
+                    elif case == 'reference':
+                        store.connection.execute('UPDATE youtube_backlog_attempts SET reference_id = ? WHERE id = ?', (pending[1]['reference_id'], attempt))
+                    elif case == 'terminal':
+                        store.connection.execute("UPDATE youtube_backlog_batches SET block_reason = 'playlist_item_retry_failed' WHERE batch_id = ?", (batch_id,))
+                    elif case == 'unapproved':
+                        store.connection.execute("UPDATE youtube_backlog_policies SET approval_state = 'cancelled' WHERE policy_fingerprint = ?", (fp,))
+                    elif case == 'lease':
+                        manager._acquire_lease(batch_id, NOW)
+                    elif case == 'active_batch':
+                        store.connection.execute("INSERT INTO youtube_backlog_batches SELECT 'other', policy_fingerprint, playlist_title, 'other-marker', description, privacy_status, quota_day, 'running', 'other-playlist', NULL, NULL, NULL, created_at, updated_at FROM youtube_backlog_batches WHERE batch_id = ?", (batch_id,))
+                    elif case == 'quota':
+                        store.record_youtube_api_read('channels.list', 51, created_at='2026-09-19T17:45:00Z')
+                    elif case == 'read_error':
+                        adapter.item_errors = [YouTubeHTTPError('temporary', status_code=503)]
+                    elif case == 'repeated_page':
+                        adapter.list_playlist_items = lambda playlist_id, **kwargs: YouTubePage(tuple(adapter.items), 'repeat')
+                    with self.assertRaises((BacklogBlockedError, BacklogApprovalError, BacklogError)):
+                        manager.recover_service_unavailable(batch_id, playlist_id, policy_fingerprint=fp)
+                    self.assertEqual(manager._get_batch(batch_id)['state'], 'blocked')
+                    self.assertEqual(store.connection.execute('SELECT status, quota_units FROM youtube_backlog_attempts WHERE id = ?', (attempt,)).fetchone()[:], ('failed', 50))
+                    self.assertEqual(len([c for c in adapter.calls if c[0] == 'insert']), 1)
+                    self.assertEqual(len([c for c in adapter.calls if c[0] == 'create']), 1)
+                finally:
+                    store.close()
+
+    def test_recover_service_unavailable_after_sixteen_inserts(self):
+        for remote_has_failed_item in (False, True):
+            with self.subTest(remote_has_failed_item=remote_has_failed_item), tempfile.TemporaryDirectory() as directory:
+                store, manifest = _ready_store(Path(directory) / "state.sqlite3", 20)
+                try:
+                    adapter = FakeBacklogAdapter()
+                    manager = _manager(store, adapter, worker_id="test")
+                    policy = manager.prepare_policy("UC-window", "UC-window", daily_quota_limit=1101, quota_reserve=50, validation_freshness="prior_accepted")
+                    manager.approve_policy(policy["policy_fingerprint"], policy["policy_fingerprint"])
+                    manager.enqueue_manifest(manifest["fingerprint"])
+                    batch_id = manager.run_window(max_operations=16)["batches"][0]["batch_id"]
+                    batch = manager._get_batch(batch_id)
+                    reference = store.connection.execute("SELECT reference_id, video_id FROM youtube_backlog_references WHERE batch_id = ? AND state = 'allocated' ORDER BY reference_id LIMIT 1", (batch_id,)).fetchone()
+                    attempt = manager._reserve(batch, manager._get_policy(policy["policy_fingerprint"]), "playlistItems.insert", 50, NOW, reference_id=reference["reference_id"])
+                    manager._attempt(attempt, "failed", reason="SERVICE_UNAVAILABLE", current=NOW)
+                    manager._update_batch(batch_id, state="blocked", block_reason="playlist_item_insert_failed", updated_at="2026-09-19T17:45:00Z")
+                    if remote_has_failed_item:
+                        adapter.items.append({"id": "PI-16", "video_id": reference["video_id"]})
+                    def paginated_items(playlist_id, *, page_token=None):
+                        adapter.calls.append(('list_items', playlist_id, page_token))
+                        start = int(page_token or 0)
+                        end = min(start + 7, len(adapter.items))
+                        return YouTubePage(tuple(adapter.items[start:end]), str(end) if end < len(adapter.items) else None)
+                    adapter.list_playlist_items = paginated_items
+                    manager.recover_service_unavailable(batch_id, "PL-window", policy_fingerprint=policy["policy_fingerprint"])
+                    self.assertEqual(manager._get_batch(batch_id)["state"], "running")
+                    self.assertEqual(store.connection.execute("SELECT status, reason, quota_units FROM youtube_backlog_attempts WHERE id = ?", (attempt,)).fetchone()[:], ("failed", "SERVICE_UNAVAILABLE", 50))
+                    self.assertEqual(store.connection.execute("SELECT state FROM youtube_backlog_references WHERE reference_id = ?", (reference["reference_id"],)).fetchone()[0], "inserted" if remote_has_failed_item else "allocated")
+                    self.assertEqual(len([c for c in adapter.calls if c[0] == "insert"]), 16)
+                    self.assertEqual(len([c for c in adapter.calls if c[0] == "create"]), 1)
+                    manager.run_window(policy_fingerprint=policy["policy_fingerprint"], max_operations=1)
+                    self.assertEqual(len([item for item in adapter.items if item['video_id'] == reference['video_id']]), 1)
+                    self.assertEqual(len([c for c in adapter.calls if c[0] == 'insert']), 17)
+                    self.assertEqual(len([c for c in adapter.calls if c[0] == 'create']), 1)
+                finally:
+                    store.close()
+
+    def _paced_fixture(self, directory, count=10):
+        store, manifest = _ready_store(Path(directory) / "state.sqlite3", count)
+        adapter = FakeBacklogAdapter()
+        manager = _manager(store, adapter, worker_id="test")
+        policy = manager.prepare_policy("UC-window", "UC-window", daily_quota_limit=50 * (count + 2) + 1, quota_reserve=50, validation_freshness="prior_accepted")
+        manager.approve_policy(policy["policy_fingerprint"], policy["policy_fingerprint"])
+        manager.enqueue_manifest(manifest["fingerprint"])
+        return store, adapter, manager
+
+    def test_pacing_across_bounded_runs_with_subsecond_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                manager.fake_clock.now += timedelta(microseconds=900000)
+                manager.run_window(max_operations=5)
+                self.assertEqual(len(adapter.items), 5)
+                manager.run_window(max_operations=1)
+                self.assertEqual(manager.fake_clock.sleeps, [5.0])
+                self.assertEqual(len(adapter.items), 6)
+            finally:
+                store.close()
+
+    def test_retry_exhaustion_and_new_quota_day_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                original = adapter.insert_playlist_item
+                failures = [YouTubeHTTPError("temporary", status_code=400, reason="SERVICE_UNAVAILABLE") for _ in range(4)]
+                post_times = []
+                def insert(playlist_id, video_id):
+                    post_times.append(manager.fake_clock.now)
+                    if failures:
+                        adapter.calls.append(("insert", playlist_id, video_id))
+                        raise failures.pop(0)
+                    return original(playlist_id, video_id)
+                adapter.insert_playlist_item = insert
+                result = manager.run_window(max_operations=1)
+                self.assertEqual(sum(manager.fake_clock.sleeps), 210)
+                self.assertEqual([(b - a).total_seconds() for a, b in zip(post_times, post_times[1:])], [30, 60, 120])
+                batch = result["batches"][0]
+                self.assertEqual(batch["block_reason"], "insert_retry_exhausted")
+                self.assertEqual(batch["next_run_at"], "2026-09-20T07:00:00Z")
+                attempts = store.connection.execute("SELECT status, reason, attempt_number, quota_units FROM youtube_backlog_attempts WHERE operation='playlistItems.insert' ORDER BY id").fetchall()
+                self.assertEqual([tuple(row) for row in attempts], [("ambiguous", "SERVICE_UNAVAILABLE", n, 50) for n in range(1, 5)])
+                manager.run_window(max_operations=1)
+                self.assertEqual(len([c for c in adapter.calls if c[0] == "insert"]), 4)
+                manager.fake_clock.now = datetime(2026, 9, 20, 7, tzinfo=timezone.utc)
+                manager.run_window(max_operations=1)
+                self.assertEqual(len(adapter.items), 1)
+                self.assertEqual(store.connection.execute("SELECT quota_day FROM youtube_backlog_attempts WHERE operation='playlistItems.insert' ORDER BY id DESC LIMIT 1").fetchone()[0], "2026-09-20")
+            finally:
+                store.close()
+
+    def test_ambiguous_success_visible_during_wait_is_adopted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                original = adapter.insert_playlist_item
+                def insert(playlist_id, video_id):
+                    adapter.calls.append(("insert", playlist_id, video_id))
+                    manager.fake_clock.pending_video = video_id
+                    raise TimeoutError()
+                adapter.insert_playlist_item = insert
+                sleep = manager.fake_clock.sleep
+                def delayed_visibility(seconds):
+                    sleep(seconds)
+                    if not adapter.items:
+                        adapter.items.append({"id": "PI-late", "video_id": manager.fake_clock.pending_video})
+                manager.sleeper = delayed_visibility
+                manager.run_window(max_operations=1)
+                self.assertEqual(len([c for c in adapter.calls if c[0] == "insert"]), 1)
+                self.assertEqual(len(adapter.items), 1)
+                self.assertEqual(store.connection.execute("SELECT status FROM youtube_backlog_attempts WHERE operation='playlistItems.insert'").fetchone()[0], "reconciled")
+            finally:
+                store.close()
+
+    def test_interrupted_retry_wait_preserves_deadline_and_allowance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                def insert(playlist_id, video_id):
+                    adapter.calls.append(("insert", playlist_id, video_id))
+                    raise TimeoutError()
+                adapter.insert_playlist_item = insert
+                def interrupt(seconds):
+                    raise KeyboardInterrupt()
+                manager.sleeper = interrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    manager.run_window(max_operations=1)
+                batch = manager.status()["batches"][0]
+                self.assertEqual(batch["block_reason"], "insert_retry_wait")
+                self.assertEqual(batch["next_run_at"], "2026-09-19T17:45:30Z")
+                manager.run_window(max_operations=1)
+                self.assertEqual(len([c for c in adapter.calls if c[0] == "insert"]), 1)
+                manager.fake_clock.now += timedelta(seconds=30)
+                manager.sleeper = manager.fake_clock.sleep
+                manager.run_window(max_operations=1)
+                attempts = store.connection.execute("SELECT attempt_number FROM youtube_backlog_attempts WHERE operation='playlistItems.insert' ORDER BY id").fetchall()
+                self.assertEqual([r[0] for r in attempts], [1, 2, 3, 4])
+                self.assertEqual(sum(manager.fake_clock.sleeps), 180)
+            finally:
+                store.close()
+
+    def test_lost_lease_prevents_retry_post(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                def insert(playlist_id, video_id):
+                    adapter.calls.append(("insert", playlist_id, video_id))
+                    raise TimeoutError()
+                adapter.insert_playlist_item = insert
+                def steal(seconds):
+                    manager.fake_clock.sleep(seconds)
+                    store.connection.execute("UPDATE youtube_backlog_leases SET owner = 'other'")
+                manager.sleeper = steal
+                with self.assertRaises(BacklogError):
+                    manager.run_window(max_operations=1)
+                self.assertEqual(len([c for c in adapter.calls if c[0] == "insert"]), 1)
+            finally:
+                store.close()
+
+    def test_success_resets_retry_allowance_for_next_video(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                original = adapter.insert_playlist_item
+                per_video = {}
+                def insert(playlist_id, video_id):
+                    per_video[video_id] = per_video.get(video_id, 0) + 1
+                    if per_video[video_id] <= 3:
+                        adapter.calls.append(("insert", playlist_id, video_id))
+                        raise YouTubeHTTPError("temporary", status_code=503, reason="backendError")
+                    return original(playlist_id, video_id)
+                adapter.insert_playlist_item = insert
+                manager.run_window(max_operations=2)
+                self.assertEqual(list(per_video.values()), [4, 4])
+                self.assertEqual(sum(manager.fake_clock.sleeps), 420)
+                self.assertEqual(len(adapter.items), 2)
+            finally:
+                store.close()
+
+    def test_quota_error_during_ambiguous_reconciliation_stays_sealed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                def insert(playlist_id, video_id):
+                    adapter.calls.append(("insert", playlist_id, video_id))
+                    raise TimeoutError()
+                def list_playlists(**kwargs):
+                    raise YouTubeHTTPError("quota", status_code=403, reason="quotaExceeded")
+                adapter.insert_playlist_item = insert
+                adapter.list_playlists = list_playlists
+                result = manager.run_window(max_operations=1)
+                self.assertEqual(result["batches"][0]["state"], "sealed")
+                self.assertEqual(result["batches"][0]["seal_reason"], "quota_exhausted_during_playlist_reconciliation")
+                self.assertEqual(result["reference_counts"], {"waiting": 10})
+                self.assertEqual(len([c for c in adapter.calls if c[0] == "insert"]), 1)
+            finally:
+                store.close()
+
+    def test_long_retry_after_persists_without_sleep(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                def insert(playlist_id, video_id):
+                    raise YouTubeHTTPError("temporary", status_code=503, reason="backendError", retry_after=300)
+                adapter.insert_playlist_item = insert
+                batch = manager.run_window(max_operations=1)["batches"][0]
+                self.assertEqual(batch["next_run_at"], "2026-09-19T17:50:00Z")
+                self.assertEqual(batch["block_reason"], "insert_retry_wait")
+                self.assertEqual(manager.fake_clock.sleeps, [])
+            finally:
+                store.close()
+
+    def test_reconciliation_transient_preserves_retry_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                def insert(playlist_id, video_id):
+                    adapter.calls.append(("insert", playlist_id, video_id))
+                    raise TimeoutError()
+                adapter.insert_playlist_item = insert
+                original = adapter.list_playlists
+                adapter.list_playlists = lambda **kwargs: (_ for _ in ()).throw(YouTubeHTTPError("temporary", status_code=503, reason="backendError"))
+                batch = manager.run_window(max_operations=1)["batches"][0]
+                self.assertEqual(batch["block_reason"], "insert_retry_wait")
+                self.assertEqual(batch["next_run_at"], "2026-09-19T17:45:32Z")
+                manager.fake_clock.now += timedelta(seconds=2)
+                adapter.list_playlists = original
+                manager.run_window(max_operations=1)
+                attempts = store.connection.execute("SELECT attempt_number FROM youtube_backlog_attempts WHERE operation='playlistItems.insert' ORDER BY id").fetchall()
+                self.assertEqual([row[0] for row in attempts], [1, 2, 3, 4])
+            finally:
+                store.close()
+
+    def test_authorization_failure_does_not_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, adapter, manager = self._paced_fixture(directory)
+            try:
+                def insert(playlist_id, video_id):
+                    adapter.calls.append(("insert", playlist_id, video_id))
+                    raise YouTubeHTTPError("denied", status_code=401, reason="authError")
+                adapter.insert_playlist_item = insert
+                with self.assertRaises(BacklogBlockedError):
+                    manager.run_window(max_operations=1)
+                self.assertEqual(len([c for c in adapter.calls if c[0] == "insert"]), 1)
+                self.assertEqual(manager.status()["batches"][0]["state"], "blocked")
+            finally:
+                store.close()
+
     def test_threshold_calculation_is_not_hardcoded(self):
         self.assertEqual(required_window_units(178), 8954)
         self.assertEqual(maximum_window_videos(9_000), 178)
@@ -109,7 +440,7 @@ class BacklogTests(unittest.TestCase):
             store, manifest = _ready_store(Path(directory) / "state.sqlite3", 1, thread_number="920000000")
             try:
                 adapter = FakeBacklogAdapter()
-                manager = QuotaWindowBacklog(store, adapter, worker_id="test", clock=lambda: NOW)
+                manager = _manager(store, adapter, worker_id="test")
                 policy = manager.prepare_policy(
                     "UC-window",
                     "UC-window",
@@ -135,7 +466,7 @@ class BacklogTests(unittest.TestCase):
             try:
                 adapter = FakeBacklogAdapter()
                 adapter.video_payloads[manifest["youtube"][0]["video_id"]] = "unavailable"
-                manager = QuotaWindowBacklog(store, adapter, worker_id="test", clock=lambda: NOW)
+                manager = _manager(store, adapter, worker_id="test")
                 policy = manager.prepare_policy(
                     "UC-window",
                     "UC-window",
@@ -160,7 +491,7 @@ class BacklogTests(unittest.TestCase):
             store, manifest = _ready_store(Path(directory) / "state.sqlite3", 6)
             try:
                 adapter = FakeBacklogAdapter()
-                manager = QuotaWindowBacklog(store, adapter, worker_id="test", clock=lambda: NOW)
+                manager = _manager(store, adapter, worker_id="test")
                 policy = manager.prepare_policy("UC-window", "UC-window", validation_freshness="same_window")
                 manager.approve_policy(policy["policy_fingerprint"], policy["policy_fingerprint"])
                 manager.enqueue_manifest(manifest["fingerprint"])
@@ -187,7 +518,7 @@ class BacklogTests(unittest.TestCase):
                     [VideoValidation(second["youtube"][0]["video_id"], "accepted", "usable", "public", "processed")],
                 )
                 adapter = FakeBacklogAdapter()
-                manager = QuotaWindowBacklog(store, adapter, worker_id="test", clock=lambda: NOW)
+                manager = _manager(store, adapter, worker_id="test")
                 policy = manager.prepare_policy("UC-window", "UC-window", daily_quota_limit=201, quota_reserve=50, validation_freshness="prior_accepted")
                 manager.approve_policy(policy["policy_fingerprint"], policy["policy_fingerprint"])
                 manager.enqueue_manifest(first["fingerprint"], enqueue_at="2026-09-19T17:40:00Z")
@@ -209,7 +540,7 @@ class BacklogTests(unittest.TestCase):
             store, manifest = _ready_store(Path(directory) / "state.sqlite3", 2, thread_number="920000004")
             try:
                 adapter = FakeBacklogAdapter()
-                manager = QuotaWindowBacklog(store, adapter, worker_id="test", clock=lambda: NOW)
+                manager = _manager(store, adapter, worker_id="test")
                 policy = manager.prepare_policy("UC-window", "UC-window", daily_quota_limit=200, quota_reserve=50, validation_freshness="prior_accepted")
                 manager.approve_policy(policy["policy_fingerprint"], policy["policy_fingerprint"])
                 manager.enqueue_manifest(manifest["fingerprint"])
@@ -228,7 +559,7 @@ class BacklogTests(unittest.TestCase):
             try:
                 adapter = FakeBacklogAdapter()
                 adapter.item_errors = [YouTubeHTTPError("temporary", status_code=404, reason="playlistNotFound")]
-                manager = QuotaWindowBacklog(store, adapter, worker_id="test", clock=lambda: NOW)
+                manager = _manager(store, adapter, worker_id="test")
                 policy = manager.prepare_policy("UC-window", "UC-window", daily_quota_limit=200, quota_reserve=50, validation_freshness="prior_accepted")
                 manager.approve_policy(policy["policy_fingerprint"], policy["policy_fingerprint"])
                 manager.enqueue_manifest(manifest["fingerprint"])
@@ -246,7 +577,7 @@ class BacklogTests(unittest.TestCase):
             store, manifest = _ready_store(Path(directory) / "state.sqlite3", 2, thread_number="920000006")
             try:
                 adapter = FakeBacklogAdapter()
-                manager = QuotaWindowBacklog(store, adapter, worker_id="test", clock=lambda: NOW)
+                manager = _manager(store, adapter, worker_id="test")
                 policy = manager.prepare_policy("UC-window", "UC-window", daily_quota_limit=200, quota_reserve=50, validation_freshness="prior_accepted")
                 manager.approve_policy(policy["policy_fingerprint"], policy["policy_fingerprint"])
                 manager.enqueue_manifest(manifest["fingerprint"])

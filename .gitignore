@@ -44,3 +44,8 @@ node_modules/
 build/
 dist/
 .artifacts/
+
+# Local worker and signing artifacts
+dashboard-password
+*.automation.lock
+extension/.amo-upload-uuid

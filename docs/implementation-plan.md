@@ -2,50 +2,20 @@
 
 ## Status
 
-**Stage 7 accepted; Slice 6 quota-window backlog implemented.** Slices 1–5 are implemented and a
-user-owned read-only OAuth acceptance was verified. The current writer increment is
-local-first and covered by fake-adapter tests; it does not make a live YouTube
-call during development or tests. The legacy per-thread writer state is
-migrated into a sealed historical batch with inserted, unavailable, and waiting
-backlog references. The old plan must never resume.
-
-The next operational prerequisite is a durable personal-use OAuth grant: move
-the existing External app to In production, then reauthorize the exact write
-profile. The new recovery wizard preserves backlog references and provenance
-while clearing authorization-derived local state. This is distinct from
-formal OAuth verification and performs no playlist write or backlog-policy
-approval.
+The local worker and signed-extension workflow are implemented. See
+[setup](setup.md) for configuring a fresh installation. Automated tests use
+fixtures and fake YouTube adapters.
 
 ## Outcome
 
-The user manually opens one complete Desuarchive `/mu/` thread in Firefox and explicitly invokes an extension. The extension extracts media links from the loaded document without crawling the archive. A local Python companion previews a frozen manifest and, after explicit approval, enqueues usable references into a global FIFO backlog. An explicitly approved standing policy fills private `/bleep/ <MMDDYYHHMM>` quota-window playlists in Europe/Budapest; quota exhaustion seals a playlist and requeues uninserted references for a later batch.
+The user opens a complete Desuarchive thread and explicitly extracts and
+transfers it in Firefox. The local worker records the capture and, after
+one-time approval of a standing policy, validates and queues eligible
+videos. It creates private playlists and resumes checkpointed work under
+the selected channel's quota and retry rules.
 
-The authoritative extraction and YouTube-write rules are in `product-requirements.md`.
-
-## Agent workflow
-
-1. Ask the user to choose Sol Medium or Astra Medium for analysis and planning when both are available.
-2. Use `planner_sol` for `gpt-5.6-sol` at `medium`, or `planner_astra` for `gpt-6-astra` at `medium`, according to that choice.
-3. Assign all application code, tests, build files, and executable configuration changes to `implementation_luna`, which uses `gpt-5.6-luna` at `max`.
-4. Planning agents inspect and review in read-only mode. If a requested model is unavailable, report that before substitution or implementation.
-
-User-selectable CLI profiles are installed as `desu-plan-sol`, `desu-plan-astra`, and `desu-implement` under `~/.codex/`.
-
-## Post-upgrade checks (historical gate)
-
-These checks were the pre-implementation gate.  The current Slice 6 backlog
-increment is authorized and implemented; rerun the environment checks after a
-future system change, but do not treat this historical section as a new
-planning or implementation block:
-
-- Confirm the system upgrade finished successfully and no package operation remains in progress.
-- Confirm the project opens as trusted and its `.codex/config.toml`, custom agents, and `AGENTS.md` load without warnings.
-- Confirm `gpt-5.6-sol` Medium and `gpt-6-astra` Medium availability; present the available planning choices to the user.
-- Confirm `gpt-5.6-luna` Max availability. Implementation remains paused until it is available.
-- Record current Firefox, Python, Git, and Codex versions.
-- Inspect `git status` and preserve all existing project files and user changes.
-
-The gate is complete when the user has selected an available planning model and Luna Max is available for implementation.
+The [product requirements](product-requirements.md) define extraction and
+YouTube write behavior.
 
 ## Architecture
 

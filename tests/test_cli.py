@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from desuarchive_playlists.cli import _youtube_service, build_parser, main
+from desuarchive_playlists.cli import _print_backlog, _youtube_service, build_parser, main
 from desuarchive_playlists.manifest import canonical_json
 from desuarchive_playlists.pairing import read_pairing
 from desuarchive_playlists.storage import ManifestStore
@@ -15,6 +15,40 @@ from tests.test_storage import make_manifest
 
 
 class CompanionCLITests(unittest.TestCase):
+    def test_standalone_serve_is_removed_and_local_app_defaults_to_intake_only(self):
+        parser = build_parser()
+        self.assertNotIn("    serve ", parser.format_help())
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as result:
+            parser.parse_args(["serve", "--pairing-file", "/tmp/pairing", "--database", "/tmp/state"])
+        self.assertEqual(result.exception.code, 2)
+        args = parser.parse_args(["local-app", "--pairing-file", "/tmp/pairing", "--database", "/tmp/state"])
+        self.assertFalse(args.enable_writes)
+        self.assertIsNone(args.policy_fingerprint)
+
+    def test_backlog_output_shows_paused_and_blocked_batches(self):
+        status = {
+            "ready": False,
+            "batches": [
+                {"batch_id": "batch:retry", "playlist_title": "/bleep/ test", "playlist_id": "PL123",
+                 "state": "running", "next_run_at": "2026-12-04T12:00:00Z", "block_reason": "retry_wait"},
+                {"batch_id": "batch:checkpoint", "state": "blocked", "block_reason": "retry_exhausted"},
+                {"batch_id": "batch:old", "state": "completed"},
+                {"state": "paused"},
+            ],
+        }
+        with patch("builtins.print") as output:
+            _print_backlog(status, "human")
+        text = "\n".join(call.args[0] for call in output.call_args_list)
+        for expected in ("batch:retry", "/bleep/ test", "PL123", "retry_wait", "2026-12-04T12:00:00Z",
+                         "batch:checkpoint", "retry_exhausted", "Batch: unknown (state: paused)"):
+            self.assertIn(expected, text)
+        self.assertNotIn("batch:old", text)
+        with patch("builtins.print") as output:
+            _print_backlog(status, "json")
+        self.assertEqual(json.loads(output.call_args.args[0]), status)
+        with patch("builtins.print"):
+            _print_backlog({"ready": True}, "human")
+
     def test_youtube_service_uses_active_metadata_profile_for_read_operations(self):
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "state.sqlite3"
