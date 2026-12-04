@@ -23,9 +23,9 @@ mkdir -p -m 700 "$HOME/.local/state/desuarchive-playlists" "$HOME/.config/desuar
 
 ## Install Firefox extension
 
-A persistent install in ordinary Firefox needs a Mozilla-signed XPI. Use your existing signed XPI if you have one. To obtain an unlisted signature, use a Mozilla Add-ons developer account authorized to sign the extension's add-on ID.
+Firefox 142 or newer can install the signed `desuarchive-playlist-extractor-0.2.0.xpi` from the [GitHub release](https://github.com/kpnzzz/desuarchive-playlists/releases/tag/v0.1.0). In Firefox, open `about:addons`, click the gear, choose **Install Add-on From File**, and select the downloaded XPI. Restart Firefox, then confirm the extension remains enabled. If the matching signed extension is already installed and paired, continue with the same installation.
 
-The included interactive wizard performs checks as described in its prompts; install its Node dependencies first:
+Use the signing wizard when building your own signed package. It requires a Mozilla Add-ons developer account authorized to sign the add-on ID. Install its Node dependencies and start it with these commands.
 
 ```sh
 npm ci
