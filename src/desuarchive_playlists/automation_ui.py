@@ -22,12 +22,13 @@ _PAGE = r'''<!doctype html>
 @media(max-width:700px){.mobile-overview{display:block;padding:10px 16px}.mobile-overview .detail{padding:5px 0}.mobile-overview .detail:first-child{border-top:0}.shell{padding:20px 18px 36px}.hero{margin:28px 0 16px;align-items:start;flex-direction:column;gap:14px}h1{font-size:30px}.grid{grid-template-columns:1fr;gap:10px}.summary{padding:12px 16px;display:grid;grid-template-columns:1fr auto;gap:2px 12px;align-items:baseline}.summary .value{font-size:21px;margin:0;text-align:right}.summary .sub{grid-column:1 / -1}.wide{grid-column:auto}.table-head,.row{grid-template-columns:1.6fr 1fr 1fr;gap:8px}.detail{padding:10px 0}}
 </style></head><body><main class="shell"><header class="top"><div class="brand"><div class="mark">♫</div><span>playlist companion</span></div><div class="local">LOCAL DASHBOARD</div></header>
 <section class="hero"><div><h1>Playlist queue</h1><p>Local automation status and upcoming work.</p></div><button id="toggle" class="button" disabled>Loading…</button></section><div id="error" class="error" role="status" aria-live="polite"></div>
-<div class="grid"><section class="card summary"><div class="label">AUTOMATION</div><div class="value" id="state">Loading…</div><div class="sub" id="message">Checking local status</div></section><section class="card summary"><div class="label">DISTINCT VIDEOS QUEUED</div><div class="value" id="waiting">—</div><div class="sub" id="queue-status">—</div></section><section class="card summary"><div class="label">NEXT ELIGIBLE RUN</div><div class="value" id="next">—</div><div class="sub" id="next-detail">When the worker is eligible</div></section>
+<div class="grid"><section class="card summary"><div class="label">AUTOMATION</div><div class="value" id="state">Loading…</div><div class="sub" id="message">Checking local status</div></section><section class="card summary"><div class="label">EXPECTED DISTINCT VIDEOS</div><div class="value" id="waiting">—</div><div class="sub">Local estimate for a new playlist</div><div class="sub" id="queue-breakdown">—</div><div class="sub" id="queue-pending"></div><div class="sub" id="queue-manifests"></div><div class="sub" id="queue-status">—</div></section><section class="card summary"><div class="label">NEXT ELIGIBLE RUN</div><div class="value" id="next">—</div><div class="sub" id="next-detail">When the worker is eligible</div></section>
 <section class="card mobile-overview"><div class="detail"><span>Active playlist</span><span id="active-playlist">—</span></div><div class="detail"><span>Quota available</span><span id="mobile-available">—</span></div><div class="detail"><span>Confirmed channel</span><span id="mobile-channel">—</span></div><div class="detail"><span>Playlist visibility</span><span id="mobile-visibility">—</span></div></section><section class="card wide"><div class="section-head"><h2 class="section-title">Recent playlists</h2></div><div class="table-head"><span>Playlist</span><span>Status</span><span>Next run</span></div><div id="playlists"><div class="empty">Loading playlists…</div></div></section><section class="card"><div class="section-head"><h2 class="section-title">At a glance</h2></div><div class="detail"><span>Confirmed channel</span><span id="channel">—</span></div><div class="detail"><span>Playlist visibility</span><span id="visibility">—</span></div><div class="detail"><span>Inbox</span><span id="inbox">—</span></div><div class="detail"><span>Quota used</span><span id="used">—</span></div><div class="detail"><span>Quota available</span><span id="available">—</span></div></section></div></main>
 <script>
 'use strict';
 const el = id => document.getElementById(id);
 const show = value => value === undefined || value === null || value === '' ? '—' : String(value);
+const count = value => Number.isSafeInteger(value) ? value.toLocaleString() : show(value);
 const date = value => { if (!value) return '—'; const parsed = new Date(value); return isNaN(parsed) ? String(value) : parsed.toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}); };
 let paused = false;
 function render(s) {
@@ -44,7 +45,16 @@ function render(s) {
   el('mobile-visibility').textContent = show(visibility);
   el('state').textContent = s.writes_enabled === false ? 'Intake only' : paused ? 'Paused' : show(s.state || (s.enabled === false ? 'Disabled' : s.enabled === true ? 'Active' : 'Unknown'));
   el('message').textContent = paused ? 'Paused until resumed' : show(s.message || (s.writes_enabled === false ? 'Unattended writes are disabled' : 'Monitoring local activity'));
-  el('waiting').textContent = show(queue.waiting_distinct_videos ?? queue.waiting ?? s.waiting_distinct_videos);
+  const expected = queue.expected_distinct_videos ?? s.expected_distinct_videos;
+  const waiting = queue.validated_waiting_distinct_videos ?? s.validated_waiting_distinct_videos ?? queue.waiting_distinct_videos ?? queue.waiting ?? s.waiting_distinct_videos;
+  const pending = queue.pending_validation_distinct_videos ?? s.pending_validation_distinct_videos;
+  const manifests = queue.pending_manifest_count ?? s.pending_manifest_count;
+  const capacity = queue.window_capacity ?? s.window_capacity;
+  el('waiting').textContent = count(expected);
+  const hasThreshold = Number.isSafeInteger(capacity) && capacity > 0;
+  el('queue-breakdown').textContent = waiting != null ? (hasThreshold ? `${count(waiting)} of ${count(capacity)} validated videos needed for a new batch` : `${count(waiting)} validated waiting`) : (hasThreshold ? `${count(capacity)} validated videos needed for a new batch` : '');
+  el('queue-pending').textContent = pending != null ? `${count(pending)} additional videos awaiting YouTube validation` : '';
+  el('queue-manifests').textContent = manifests != null ? `${count(manifests)} pending ${manifests === 1 ? 'thread' : 'threads'}` : '';
   el('next').textContent = paused ? '—' : date(s.next_run_at ?? queue.next_run_at);
   el('next-detail').textContent = paused ? 'Paused until resumed' : s.writes_enabled === false ? 'Unattended writes are disabled' : 'When the worker is eligible';
   let inbox = s.inbox_count ?? s.inbox;
@@ -53,7 +63,9 @@ function render(s) {
   el('used').textContent = show(quota.used_units ?? quota.quota_used_units ?? s.quota_used_units ?? queue.quota_used_units);
   el('available').textContent = show(quota.available_units ?? quota.quota_available_units ?? s.quota_available_units ?? queue.quota_available_units);
   el('mobile-available').textContent = el('available').textContent;
-  el('queue-status').textContent = show(queue.ready_reason ?? s.ready_reason);
+  const reason = queue.ready_reason ?? s.ready_reason;
+  const thresholdReasons = ['not enough distinct videos for a full quota window', 'not enough distinct usable waiting videos for one clean quota window'];
+  el('queue-status').textContent = hasThreshold && typeof reason === 'string' && thresholdReasons.includes(reason.trim().toLowerCase()) ? '' : (reason == null ? '' : show(reason));
   const rows = el('playlists'); rows.replaceChildren();
   const batches = Array.isArray(s.batches) ? s.batches : Array.isArray(queue.batches) ? queue.batches : [];
   const active = batches.find(batch => batch.state === 'running' || batch.state === 'allocated');

@@ -92,6 +92,11 @@
   private batch when the queue meets the policy's readiness threshold.
 - Provide a separate loopback dashboard with queue, playlist, quota, and
   next-run status and a persistent pause control. Pausing keeps intake open.
+- Show the expected number of distinct videos for future playlists from the
+  local inbox and the validated waiting queue, even during a quota wait.
+  Exclude recorded successful additions and videos already allocated to an
+  open playlist. Mark which part of the estimate still needs YouTube
+  validation. Validation and writes use the approved quota budget.
 
 ## OAuth publishing and recovery
 

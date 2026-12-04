@@ -146,15 +146,43 @@ class LocalPlaylistWorker:
             status = manager.status(policy_fingerprint=self.policy_fingerprint) if self.policy_fingerprint else None
         except (KeyError, ValueError, RuntimeError):
             status = None
-        with self.store._lock:
-            counts = {str(r['state']): int(r['n']) for r in self.store.connection.execute("SELECT state, COUNT(*) n FROM youtube_backlog_references GROUP BY state")}
-            batches = [dict(r) for r in self.store.connection.execute("SELECT batch_id, playlist_title, playlist_id, state, next_run_at, block_reason, seal_reason FROM youtube_backlog_batches ORDER BY created_at, batch_id")]
-            waiting = self.store.connection.execute("SELECT COUNT(DISTINCT video_id) FROM youtube_backlog_references WHERE state='waiting'").fetchone()[0]
-        deadlines = [b['next_run_at'] for b in batches if b['state'] in ('allocated', 'running') and b['next_run_at']]
         try:
-            inbox_count = sum(1 for _ in self.inbox.scan())
+            receipts = list(self.inbox.scan())
+            inbox_count = len(receipts)
         except (OSError, ValueError):
-            inbox_count = None
+            receipts, inbox_count = None, None
+        with self.store._lock:
+            # Keep receipt eligibility and backlog state on one SQLite read snapshot,
+            # including when another process is moving a receipt into the backlog.
+            self.store.connection.execute('SAVEPOINT automation_snapshot')
+            try:
+                candidates = self._receipts(receipts) if receipts is not None else None
+                rows = self.store.connection.execute("""
+                    SELECT r.video_id, r.state, r.manifest_fingerprint, r.source_ordinal,
+                           COALESCE(a.state, 'unapproved') AS approval_state
+                    FROM youtube_backlog_references r
+                    LEFT JOIN manifest_approvals a ON a.fingerprint = r.manifest_fingerprint
+                """).fetchall()
+                excluded = {r['video_id'] for r in rows if r['state'] in ('allocated', 'inserted')}
+                waiting_ids = {r['video_id'] for r in rows
+                               if r['state'] == 'waiting' and r['approval_state'] != 'cancelled'} - excluded
+                terminal = {(r['manifest_fingerprint'], r['source_ordinal']) for r in rows
+                            if r['state'] == 'unavailable'}
+                pending_ids = None if candidates is None else {
+                    item['video_id'] for manifest in candidates
+                    for ordinal, item in enumerate(manifest.get('youtube', ()))
+                    if (manifest['fingerprint'], ordinal) not in terminal
+                } - excluded - waiting_ids
+                pending_count = None if candidates is None else len(candidates)
+                expected = None if pending_ids is None else len(waiting_ids) + len(pending_ids)
+                counts = {}
+                for row in rows:
+                    counts[row['state']] = counts.get(row['state'], 0) + 1
+                waiting = len({r['video_id'] for r in rows if r['state'] == 'waiting'})
+                batches = [dict(r) for r in self.store.connection.execute("SELECT batch_id, playlist_title, playlist_id, state, next_run_at, block_reason, seal_reason FROM youtube_backlog_batches ORDER BY created_at, batch_id")]
+            finally:
+                self.store.connection.execute('RELEASE automation_snapshot')
+        deadlines = [b['next_run_at'] for b in batches if b['state'] in ('allocated', 'running') and b['next_run_at']]
         channel = self.store.get_selected_channel()
         paused = self._paused()
         state = 'disabled' if not self.writes_enabled else ('paused' if paused else self._state)
@@ -174,6 +202,10 @@ class LocalPlaylistWorker:
                 'window_capacity': status['window_capacity'] if status else None,
                 'privacy_status': 'private' if status and status['policy'] else None,
                 'queue_counts': counts, 'waiting_distinct_videos': waiting,
+                'validated_waiting_distinct_videos': len(waiting_ids),
+                'expected_distinct_videos': expected,
+                'pending_validation_distinct_videos': None if pending_ids is None else len(pending_ids),
+                'pending_manifest_count': pending_count,
                 'inbox_count': inbox_count, 'confirmed_channel': channel.as_dict() if channel else None,
                 'next_run_at': self._next_run_at or (min(deadlines) if deadlines else (status['next_run_at'] if status else None)),
                 'batches': batches}
@@ -193,21 +225,22 @@ class LocalPlaylistWorker:
                 self.store.connection.rollback()
                 raise
 
-    def _receipts(self):
+    def _receipts(self, manifests=None):
         """Only process folder manifests with a committed matching receipt."""
         candidates = []
-        for manifest in self.inbox.scan():
+        for manifest in self.inbox.scan() if manifests is None else manifests:
             fingerprint = manifest['fingerprint']
-            try:
-                if self.store.get_canonical_json(fingerprint) != canonical_json(manifest):
-                    continue
-            except KeyError:
-                continue
             with self.store._lock:
-                processed = self.store.connection.execute('SELECT 1 FROM automation_processed WHERE fingerprint = ?', (fingerprint,)).fetchone()
-                receipt = self.store.connection.execute('SELECT rowid FROM manifests WHERE fingerprint = ?', (fingerprint,)).fetchone()
-            if not processed and self.store.get_approval_state(fingerprint) != 'cancelled':
-                candidates.append((receipt[0], manifest))
+                receipt = self.store.connection.execute("""
+                    SELECT m.rowid, m.canonical_json
+                    FROM manifests m
+                    LEFT JOIN automation_processed p ON p.fingerprint = m.fingerprint
+                    LEFT JOIN manifest_approvals a ON a.fingerprint = m.fingerprint
+                    WHERE m.fingerprint = ? AND p.fingerprint IS NULL
+                      AND COALESCE(a.state, 'unapproved') != 'cancelled'
+                """, (fingerprint,)).fetchone()
+            if receipt and receipt['canonical_json'] == canonical_json(manifest):
+                candidates.append((receipt['rowid'], manifest))
         return [manifest for _, manifest in sorted(candidates, key=lambda item: item[0])]
 
     def _cooldown(self, state, seconds=60):

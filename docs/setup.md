@@ -111,6 +111,8 @@ Use the full exact fingerprint from preparation, including `sha256:`. Approval a
 
 The worker skips a video if the local SQLite history already records a successful addition for that YouTube video ID. Removing a video or deleting its playlist on YouTube leaves the local history intact. Back up the private database when moving to another machine so the worker retains its thread inventory, addition history, and queue. Setup on a fresh machine with an empty database starts a new history.
 
+The dashboard's expected video count includes videos from saved transfers that are still awaiting YouTube validation. It counts each video ID once and excludes videos already added or assigned to an in-progress playlist. Use the estimate to decide when to transfer more threads. YouTube validation also uses quota, so the final count of eligible videos can be lower.
+
 ## Run and control the worker
 
 For a foreground enabled run, replace the fingerprint and execute:

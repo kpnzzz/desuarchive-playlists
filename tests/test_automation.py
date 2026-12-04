@@ -175,13 +175,17 @@ class AutomationTests(unittest.TestCase):
         self.inbox.write(self.manifest)
         self.worker.set_paused(False)
         self.store.record_youtube_api_read('channels.list', 159, created_at=self.clock().isoformat())
-        self.assertEqual(self.worker.tick()['state'], 'quota_wait')
+        quota_status = self.worker.tick()
+        self.assertEqual(quota_status['state'], 'quota_wait')
+        self.assertEqual((quota_status['expected_distinct_videos'], quota_status['pending_validation_distinct_videos'], quota_status['pending_manifest_count']), (2, 2, 1))
         second = manifest_with_videos(3, thread_number='920000002')
         second['youtube'] = second['youtube'][2:]
         second['playlist']['title'] = '/bleep/'
         second['fingerprint'] = fingerprint_manifest(second)
         self.store.accept_manifest(second)
         self.inbox.write(second)
+        status = self.worker.tick()
+        self.assertEqual((status['expected_distinct_videos'], status['pending_validation_distinct_videos'], status['pending_manifest_count']), (3, 3, 2))
         self.assertEqual([item['thread_number'] for item in self.worker._receipts()],
                          [self.manifest['thread_number'], second['thread_number']])
         self.assertEqual(self.adapter.calls, [])
@@ -194,12 +198,55 @@ class AutomationTests(unittest.TestCase):
             (second['thread_number'],),
         ).fetchone()
         self.assertEqual(row['state'], 'waiting')
+        status = self.worker.snapshot()
+        self.assertEqual((status['expected_distinct_videos'], status['pending_validation_distinct_videos'], status['pending_manifest_count']), (1, 0, 0))
+
+    def test_snapshot_deduplicates_receipts_and_excludes_local_history(self):
+        self.store.approve_manifest(self.manifest['fingerprint'], self.manifest['fingerprint'])
+        _manager(self.store, self.adapter).enqueue_manifest(self.manifest['fingerprint'])
+        self.store.connection.execute("UPDATE youtube_backlog_references SET state='inserted' WHERE source_ordinal=0")
+        second = manifest_with_videos(5, thread_number='920000002')
+        second['playlist']['title'] = '/bleep/'
+        second['fingerprint'] = fingerprint_manifest(second)
+        self.store.accept_manifest(second)
+        self.inbox.write(second)
+        third = manifest_with_videos(5, thread_number='920000003')
+        third['playlist']['title'] = '/bleep/'
+        third['fingerprint'] = fingerprint_manifest(third)
+        self.store.accept_manifest(third)
+        self.inbox.write(third)
+        self.store.approve_manifest(third['fingerprint'], third['fingerprint'])
+        self.store.cancel_manifest(third['fingerprint'], third['fingerprint'])
+        self.store.connection.execute("""
+            INSERT INTO youtube_backlog_references
+                (manifest_fingerprint, source_ordinal, thread_number, video_id, enqueue_at, state)
+            SELECT ?, 0, ?, video_id, enqueue_at, 'waiting'
+            FROM youtube_backlog_references WHERE manifest_fingerprint=? AND source_ordinal=0
+        """, (third['fingerprint'], third['thread_number'], self.manifest['fingerprint']))
+        status = self.worker.set_paused(True)
+        self.assertEqual((status['waiting_distinct_videos'], status['validated_waiting_distinct_videos'], status['expected_distinct_videos'], status['pending_validation_distinct_videos'], status['pending_manifest_count']), (2, 1, 4, 3, 1))
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_snapshot_uses_local_terminal_results_and_allocated_ids_during_transition(self):
+        self.inbox.write(self.manifest)
+        self.store.approve_manifest(self.manifest['fingerprint'], self.manifest['fingerprint'])
+        _manager(self.store, self.adapter).enqueue_manifest(self.manifest['fingerprint'])
+        # A crash can leave an enqueued receipt before its processed marker.
+        before = self.worker.snapshot()
+        self.assertEqual((before['expected_distinct_videos'], before['pending_validation_distinct_videos'], before['pending_manifest_count']), (2, 0, 1))
+        self.store.connection.execute("UPDATE youtube_backlog_references SET state='allocated' WHERE source_ordinal=0")
+        self.store.connection.execute("UPDATE youtube_backlog_references SET state='unavailable' WHERE source_ordinal=1")
+        after = self.worker.snapshot()
+        self.assertEqual((after['expected_distinct_videos'], after['pending_validation_distinct_videos'], after['pending_manifest_count']), (0, 0, 1))
+        self.assertEqual(self.adapter.calls, [])
 
     def test_unmatched_receipt_and_cancelled_queued_items_fail_closed(self):
         orphan = dict(self.manifest)
         orphan['thread_number'] = '999999999'
         self.worker.inbox = type('Inbox', (), {'scan': lambda self: iter([orphan])})()
         self.worker.set_paused(False)
+        status = self.worker.snapshot()
+        self.assertEqual((status['inbox_count'], status['expected_distinct_videos'], status['pending_manifest_count']), (1, 0, 0))
         self.assertEqual(self.worker.tick()['state'], 'idle')
         self.assertEqual(self.adapter.calls, [])
         self.worker.inbox = self.inbox
@@ -229,8 +276,15 @@ class AutomationTests(unittest.TestCase):
         deadline = snapshot['next_run_at']
         self.assertIsNotNone(deadline)
         count = len(self.adapter.calls)
+        second = manifest_with_videos(3, thread_number='920000002')
+        second['playlist']['title'] = '/bleep/'
+        second['fingerprint'] = fingerprint_manifest(second)
+        self.store.accept_manifest(second)
+        self.inbox.write(second)
         self.worker.set_paused(False)
-        self.assertEqual(self.worker.tick()['state'], 'waiting')
+        waiting = self.worker.tick()
+        self.assertEqual(waiting['state'], 'waiting')
+        self.assertEqual((waiting['expected_distinct_videos'], waiting['pending_validation_distinct_videos'], waiting['pending_manifest_count']), (1, 1, 1))
         self.assertEqual(len(self.adapter.calls), count)
         self.assertNotIn('private token', str(snapshot))
         self.assertGreaterEqual(snapshot['quota_used_units'], 52)

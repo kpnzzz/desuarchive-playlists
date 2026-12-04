@@ -118,7 +118,9 @@ class DashboardBrowserTests(unittest.TestCase):
     def test_fake_data_rendering_and_pause(self):
         state = {'paused': False, 'state': 'waiting',
                  'message': 'Watching for new work', 'writes_enabled': True, 'confirmed_channel': {'channel_id': 'UCexample', 'title': 'Example channel'}, 'visibility': 'private',
-                 'inbox_count': 3, 'waiting_distinct_videos': 142,
+                 'inbox_count': 16, 'waiting_distinct_videos': 20, 'validated_waiting_distinct_videos': 16,
+                 'expected_distinct_videos': 1787, 'pending_validation_distinct_videos': 1771,
+                 'pending_manifest_count': 16, 'window_capacity': 178,
                  'ready_reason': 'Not enough distinct videos for a full quota window',
                  'quota_used_units': 2400, 'quota_available_units': 6600, 'next_run_at': '2030-01-02T08:00:00Z',
                  'batches': [{'playlist_title': '/bleep/ 0101301215', 'state': 'running'},
@@ -139,15 +141,44 @@ class DashboardBrowserTests(unittest.TestCase):
             driver = webdriver.Firefox(options=options, service=Service(executable_path=driver_path))
             driver.set_window_size(1360, 900)
             driver.get(f'http://127.0.0.1:{server.server_port}/')
-            WebDriverWait(driver, 10).until(lambda d: d.find_element('id', 'waiting').text == '142')
-            self.assertEqual(driver.find_element('id', 'inbox').text, '3')
+            expected_text = driver.execute_script('return (1787).toLocaleString()')
+            pending_text = driver.execute_script('return (1771).toLocaleString()')
+            WebDriverWait(driver, 10).until(lambda d: d.find_element('id', 'waiting').text == expected_text)
+            self.assertEqual(driver.find_element('id', 'queue-breakdown').text,
+                             '16 of 178 validated videos needed for a new batch')
+            self.assertEqual(driver.find_element('id', 'queue-pending').text,
+                             f'{pending_text} additional videos awaiting YouTube validation')
+            self.assertEqual(driver.find_element('id', 'queue-manifests').text, '16 pending threads')
+            self.assertEqual(driver.find_element('id', 'inbox').text, '16')
             self.assertEqual(driver.find_element('id', 'channel').text, 'Example channel')
             self.assertEqual(driver.find_element('id', 'visibility').text, 'private')
-            self.assertEqual(driver.find_element('id', 'queue-status').text, state['ready_reason'])
+            self.assertEqual(driver.find_element('id', 'queue-status').text, '')
             self.assertEqual(driver.find_element('id', 'used').text, '2400')
             self.assertEqual(driver.find_element('id', 'active-playlist').get_attribute('textContent'), '/bleep/ 0101301215')
             self.assertIn('<img src=x onerror=alert(1)>', driver.find_element('id', 'playlists').text)
             self.assertEqual(driver.find_elements('css selector', '#playlists img'), [])
+            driver.execute_script('render(arguments[0])', {
+                'queue': {'expected_distinct_videos': 0, 'waiting_distinct_videos': 0,
+                          'pending_validation_distinct_videos': 0, 'pending_manifest_count': 1,
+                          'window_capacity': 0, 'ready_reason': '<img src=x>'}})
+            self.assertEqual(driver.find_element('id', 'waiting').text, '0')
+            self.assertEqual(driver.find_element('id', 'queue-breakdown').text,
+                             '0 validated waiting')
+            self.assertEqual(driver.find_element('id', 'queue-pending').text,
+                             '0 additional videos awaiting YouTube validation')
+            self.assertEqual(driver.find_element('id', 'queue-manifests').text, '1 pending thread')
+            self.assertEqual(driver.find_element('id', 'queue-status').text, '<img src=x>')
+            self.assertEqual(driver.find_elements('css selector', '#queue-status img'), [])
+            driver.execute_script('render(arguments[0])', {'window_capacity': 178, 'waiting_distinct_videos': 2,
+                                  'ready_reason': 'not enough distinct usable waiting videos for one clean quota window'})
+            self.assertEqual(driver.find_element('id', 'queue-status').text, '')
+            driver.execute_script('render(arguments[0])', {'window_capacity': 178, 'ready_reason': 'Wait for quota reset'})
+            self.assertEqual(driver.find_element('id', 'queue-status').text, 'Wait for quota reset')
+            driver.execute_script('render(arguments[0])', {'waiting_distinct_videos': 9})
+            self.assertEqual(driver.find_element('id', 'waiting').text, '—')
+            self.assertEqual(driver.find_element('id', 'queue-breakdown').text, '9 validated waiting')
+            driver.refresh()
+            WebDriverWait(driver, 10).until(lambda d: d.find_element('id', 'waiting').text == expected_text)
             screenshot = os.environ.get('DASHBOARD_SCREENSHOT')
             if screenshot:
                 state['batches'][1]['playlist_title'] = '/bleep/ 1231290915'
